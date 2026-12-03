@@ -64,7 +64,7 @@ flowchart LR
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
 | `timesheets` | `ts_id` | Batch date descending, then validation reason count, hours, work date, source file, and SHA-256 of the normalized payload ascending, followed by ingestion timestamp descending. Null hours, work dates, sources, and timestamps sort last. | The latest processed batch wins across dates. Within that batch, valid candidates rank first and ties resolve from the normalized payload and ingestion metadata. |
-| `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
+| `expenses` | `exp_id` | `Window.partitionBy("exp_id").orderBy(amount ASC NULLS LAST, department ASC NULLS LAST, category ASC NULLS LAST)`, keep `row_number() = 1` | Orders only on business columns (never ingestion time or file order), so every re-run keeps the same row. Lowest amount is the conservative pick for near-duplicates (re-submitted copies with an inflated amount). The other copies go to `silver_quarantine/expenses` as `duplicate_exp_id`, so nothing is silently dropped. |
 | `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
 
 ---
@@ -105,6 +105,11 @@ flowchart LR
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | Silver | `silver_clients` | `not_null_client_id` | `ERROR` | `client_id IS NOT NULL` (Reference sample) | Fail task |
+| Silver | `silver_fx_rates_daily` | `not_null_rate` | `ERROR` | After calendar spine + LOCF forward-fill, every day x currency pair has a `rate` | Fail task |
+| Silver | `silver_invoices` | `not_null_amount_eur` | `ERROR` | `amount_eur IS NOT NULL` (FX found for `issued_date`; EUR = 1.0) | Fail task |
+| Silver | `silver_invoices` | `quarantine_ratio` | `WARN` | quarantined / (valid + quarantined) <= 8%. Routed to `silver_quarantine/invoices`: `orphan_project_id`, `missing_project_id`, `invalid_issued_at`, `invalid_paid_at`, `invalid_amount`, `unsupported_currency`, `duplicate_inv_id`. Credit notes (negative amounts) and unpaid invoices (`paid_at` NULL) are valid and kept. | Log WARN, continue |
+| Silver | `silver_expenses` | `not_null_amount_eur` | `ERROR` | `amount_eur IS NOT NULL` (FX found for `expense_date`; EUR = 1.0) | Fail task |
+| Silver | `silver_expenses` | `quarantine_ratio` | `WARN` | quarantined / (valid + quarantined) <= 8%. Routed to `silver_quarantine/expenses`: `duplicate_exp_id`, `missing_exp_id`, `invalid_amount`, `invalid_expense_date`, `unsupported_currency`. Duplicates alone are ~9% on some days, so this WARN is expected there. | Log WARN, continue |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
