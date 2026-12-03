@@ -74,7 +74,13 @@ with DAG(
         )
         # TODO: Replace these placeholders with BashOperator / SparkSubmitOperator tasks.
         ingest_reference_todo = EmptyOperator(task_id="ingest_reference_todo")
-        ingest_hr_todo = EmptyOperator(task_id="ingest_hr_todo")
+        ingest_hr = BashOperator(
+            task_id="ingest_hr",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                '/opt/workspace/spark_jobs/bronze/ingest_hr.py --batch-date "{{ ds }}"'
+            ),
+        )
         ingest_finance_todo = EmptyOperator(task_id="ingest_finance_todo")
         ingest_crm_surveys_todo = EmptyOperator(task_id="ingest_crm_surveys_todo")
 
@@ -92,16 +98,30 @@ with DAG(
             ),
         )
         # TODO: Replace placeholders with actual Silver PySpark tasks.
-        transform_employees_scd2_todo = EmptyOperator(task_id="transform_employees_scd2_todo")
+        transform_employees_scd2 = BashOperator(
+            task_id="transform_employees_scd2",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                "/opt/workspace/spark_jobs/silver/transform_employees_scd2.py "
+                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+            ),
+        )
         transform_fx_rates_todo = EmptyOperator(task_id="transform_fx_rates_todo")
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
-        transform_timesheets_todo = EmptyOperator(task_id="transform_timesheets_todo")
+        transform_timesheets = BashOperator(
+            task_id="transform_timesheets",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                "/opt/workspace/spark_jobs/silver/transform_timesheets.py "
+                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+            ),
+        )
         transform_invoices_expenses_todo = EmptyOperator(task_id="transform_invoices_expenses_todo")
         transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
         transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
 
-        transform_employees_scd2_todo >> transform_timesheets_todo
+        transform_employees_scd2 >> transform_timesheets
         transform_fx_rates_todo >> transform_invoices_expenses_todo
         transform_clients >> transform_crm_events_todo
 
