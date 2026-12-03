@@ -1,22 +1,138 @@
-"""Silver FX calendar spine & LOCF forward-fill skeleton for `silver_fx_rates_daily`.
+"""Silver FX calendar spine & LOCF forward-fill for `silver_fx_rates_daily`.
 
-TODO (Student Deliverable):
-1. Generate a complete calendar spine (`start_date`..`batch_date`) cross-joined
-   with all 6 currency pairs (`EUR`, `USD`, `CZK`).
-2. Left-join `bronze/fx_rates` and forward-fill missing Saturday/Sunday/holiday
-   rates using Spark window functions (`F.last("rate", ignorenulls=True).over(...)`).
-3. Verify `silver_fx_rates_daily` has 0 NULL rates (e.g., 84 rows for Days 1-14).
+Problem: `fx_rates` only arrive on weekdays, but invoices and expenses also
+happen on Saturdays and Sundays, so they need a rate for every calendar day.
 
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.4, 4.2.B.3) and `docs/SANITY_CHECKS.md`.
+Logic:
+1. Read `bronze/fx_rates` and type the raw columns (date, upper-case currencies,
+   double rate). If a day was re-delivered, keep the latest ingested copy.
+2. Build a calendar spine: every date from the first available rate date up to
+   `batch_date`, cross-joined with every currency pair (6 pairs).
+3. Left-join the real rates onto the spine -> weekend/holiday rows have NULL rate.
+4. Forward-fill (LOCF) per currency pair with
+   `F.last("rate", ignorenulls=True)` over a window ordered by date.
+5. Overwrite the whole Silver table (full rebuild -> idempotent re-runs).
+6. Hard DQ check: zero NULL rates, persisted to `dq_audit_results`.
+
+Output columns: `rate_date`, `currency_from`, `currency_to`, `rate`,
+`source_rate_date` (business day the rate came from), `is_forward_filled`,
+`_silver_updated_at`.
+
+Expected on Days 1-14 (`2026-01-01`..`2026-01-14`): 84 rows (14 days x 6 pairs),
+0 NULL rates. See `docs/SANITY_CHECKS.md`.
 """
 
 from __future__ import annotations
 
 import argparse
+import uuid
+from datetime import date
 
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import functions as F
 
-from spark_jobs.common.spark_session import get_spark_session
+from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
+from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
+
+
+def transform_fx_rates(
+    spark: SparkSession,
+    batch_date: str,
+    lakehouse_root: str | None = None,
+    run_id: str | None = None,
+) -> DataFrame:
+    """Build `silver/silver_fx_rates_daily` from `bronze/fx_rates` up to `batch_date`."""
+    end_date = date.fromisoformat(batch_date)
+    resolved_lakehouse = get_lakehouse_root(lakehouse_root)
+    resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
+
+    bronze_path = join_path(resolved_lakehouse, "bronze", "fx_rates")
+    silver_path = join_path(resolved_lakehouse, "silver", "silver_fx_rates_daily")
+    audit_path = join_path(resolved_lakehouse, "dq", "dq_audit_results")
+
+    # 1. Type the raw Bronze columns and keep one rate per (date, pair).
+    latest_first = Window.partitionBy("rate_date", "currency_from", "currency_to").orderBy(
+        F.col("_ingested_at").desc()
+    )
+    rates_df = (
+        spark.read.format("delta")
+        .load(bronze_path)
+        .select(
+            F.to_date(F.trim(F.col("rate_date").cast("string"))).alias("rate_date"),
+            F.upper(F.trim(F.col("currency_from"))).alias("currency_from"),
+            F.upper(F.trim(F.col("currency_to"))).alias("currency_to"),
+            F.col("rate").cast("double").alias("rate"),
+            F.col("_ingested_at"),
+        )
+        .filter(F.col("rate_date").isNotNull() & F.col("rate").isNotNull())
+        .filter(F.col("rate_date") <= F.lit(end_date))
+        .withColumn("_rn", F.row_number().over(latest_first))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn", "_ingested_at")
+    )
+
+    start_date = rates_df.agg(F.min("rate_date")).first()[0]
+    if start_date is None:
+        raise ValueError(f"No fx_rates found in {bronze_path} on or before {batch_date}.")
+
+    # 2. Calendar spine: every day from start_date to batch_date x every currency pair.
+    calendar_df = spark.range(1).select(
+        F.explode(F.sequence(F.lit(start_date), F.lit(end_date))).alias("rate_date")
+    )
+    pairs_df = rates_df.select("currency_from", "currency_to").distinct()
+    spine_df = calendar_df.crossJoin(pairs_df)
+
+    # 3. Left-join real rates (weekends stay NULL) and 4. forward-fill per pair.
+    pair_history = (
+        Window.partitionBy("currency_from", "currency_to")
+        .orderBy("rate_date")
+        .rowsBetween(Window.unboundedPreceding, Window.currentRow)
+    )
+    silver_df = (
+        spine_df.join(rates_df, ["rate_date", "currency_from", "currency_to"], "left")
+        .withColumn(
+            "source_rate_date",
+            F.last(F.when(F.col("rate").isNotNull(), F.col("rate_date")), ignorenulls=True).over(
+                pair_history
+            ),
+        )
+        .withColumn("rate", F.last("rate", ignorenulls=True).over(pair_history))
+        .withColumn("is_forward_filled", F.col("source_rate_date") != F.col("rate_date"))
+        .withColumn("_silver_updated_at", F.current_timestamp())
+        .select(
+            "rate_date",
+            "currency_from",
+            "currency_to",
+            "rate",
+            "source_rate_date",
+            "is_forward_filled",
+            "_silver_updated_at",
+        )
+    )
+
+    # 5. Full rebuild -> running the same batch_date twice gives the same table.
+    (
+        silver_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .save(silver_path)
+    )
+
+    # 6. Hard DQ gate: every calendar day must have a rate.
+    written_df = spark.read.format("delta").load(silver_path)
+    dq_result = check_not_null(
+        written_df,
+        "rate",
+        run_id=resolved_run_id,
+        batch_date=batch_date,
+        layer="silver",
+        table_name="silver_fx_rates_daily",
+        severity="ERROR",
+    )
+    write_audit_results(spark, [dq_result], audit_path)
+    enforce_dq_gate([dq_result])
+
+    return written_df
 
 
 def run(
@@ -25,8 +141,13 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
-    """TODO: Build `silver/silver_fx_rates_daily` using calendar spine + LOCF."""
-    raise NotImplementedError("TODO: Implement Silver FX rates forward-fill transformation.")
+    """Entry point used by Airflow / spark-submit."""
+    df = transform_fx_rates(spark, batch_date, lakehouse_root, run_id)
+    filled = df.filter("is_forward_filled").count()
+    print(
+        f"silver_fx_rates_daily complete for batch_date={batch_date}: "
+        f"rows={df.count()}, forward_filled={filled}"
+    )
 
 
 def parse_args() -> argparse.Namespace:
