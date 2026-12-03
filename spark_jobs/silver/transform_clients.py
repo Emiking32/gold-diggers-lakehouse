@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import uuid
 
-from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
@@ -24,6 +23,7 @@ from spark_jobs.common.spark_session import (
     get_spark_session,
     join_path,
 )
+from spark_jobs.silver._batch import replace
 
 VALID_CLIENT_TIERS = ("Standard", "Silver", "Gold", "Enterprise")
 
@@ -45,7 +45,6 @@ def transform_clients(
 
     bronze_path = join_path(resolved_lakehouse, "bronze", "clients")
     silver_path = join_path(resolved_lakehouse, "silver", "silver_clients")
-    quarantine_path = join_path(resolved_lakehouse, "silver_quarantine", "clients")
     audit_path = join_path(resolved_lakehouse, "dq", "dq_audit_results")
 
     bronze_df = spark.read.format("delta").load(bronze_path)
@@ -69,18 +68,19 @@ def transform_clients(
         "dq_reasons", F.filter(reason_exprs, lambda reason: reason.isNotNull())
     )
 
-    quarantine_df = evaluated_df.filter(F.size("dq_reasons") > 0)
-
-    dedup_window = Window.partitionBy("client_id").orderBy(
-        F.col("_ingested_at").desc(),
-        F.col("client_name").asc(),
+    dedup_window = Window.partitionBy("client_id").orderBy("client_name", "tier", "_source_file")
+    candidates = evaluated_df.filter(F.size("dq_reasons") == 0).withColumn(
+        "_rank", F.row_number().over(dedup_window)
     )
+    duplicate_rows = (
+        candidates.filter("_rank > 1")
+        .drop("_rank")
+        .withColumn("dq_reasons", F.array(F.lit("duplicate_client_id")))
+    )
+    quarantine_df = evaluated_df.filter(F.size("dq_reasons") > 0).unionByName(duplicate_rows)
     valid_df = (
-        evaluated_df.filter(F.size("dq_reasons") == 0)
-        .drop("dq_reasons")
-        .withColumn("_rn", F.row_number().over(dedup_window))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn")
+        candidates.filter("_rank = 1")
+        .drop("_rank", "dq_reasons")
         .withColumn("_silver_updated_at", F.current_timestamp())
     )
 
@@ -92,23 +92,7 @@ def transform_clients(
         .save(silver_path)
     )
 
-    # Write quarantine table idempotently by `_batch_date`.
-    if DeltaTable.isDeltaTable(spark, quarantine_path):
-        DeltaTable.forPath(spark, quarantine_path).delete(f"_batch_date = DATE '{batch_date}'")
-        if not quarantine_df.isEmpty():
-            (
-                quarantine_df.write.format("delta")
-                .mode("append")
-                .partitionBy("_batch_date")
-                .save(quarantine_path)
-            )
-    else:
-        (
-            quarantine_df.write.format("delta")
-            .mode("overwrite")
-            .partitionBy("_batch_date")
-            .save(quarantine_path)
-        )
+    replace(quarantine_df, resolved_lakehouse, "silver_quarantine", "clients", batch_date)
 
     # Sample Data Quality check & audit persistence.
     dq_result = check_not_null(

@@ -65,10 +65,6 @@ def _parse_batch_date(value: str | date) -> date:
     return date.fromisoformat(value)
 
 
-def _escape_sql_literal(value: str) -> str:
-    return value.replace("'", "''")
-
-
 def check_not_null(
     df: DataFrame,
     column_name: str,
@@ -132,20 +128,17 @@ def write_audit_results(
     audit_df = spark.createDataFrame(rows, schema=DQ_AUDIT_SCHEMA)
 
     if DeltaTable.isDeltaTable(spark, audit_table_path):
-        # Replace existing audit records for the same (batch_date, layer, table_name)
-        # so re-running a batch remains strictly idempotent.
-        unique_scopes = {(r.batch_date, r.layer, r.table_name) for r in results}
-        predicates = [
-            (
-                f"(batch_date = DATE '{bd.isoformat()}' "
-                f"AND layer = '{_escape_sql_literal(lyr)}' "
-                f"AND table_name = '{_escape_sql_literal(tbl)}')"
-            )
-            for bd, lyr, tbl in sorted(unique_scopes)
-        ]
-        DeltaTable.forPath(spark, audit_table_path).delete(" OR ".join(predicates))
-        audit_df.write.format("delta").mode("append").partitionBy("batch_date").save(
-            audit_table_path
+        match = (
+            "target.batch_date = source.batch_date AND target.layer = source.layer "
+            "AND target.table_name = source.table_name AND target.check_name = source.check_name"
+        )
+        (
+            DeltaTable.forPath(spark, audit_table_path)
+            .alias("target")
+            .merge(audit_df.alias("source"), match)
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute()
         )
     else:
         audit_df.write.format("delta").mode("overwrite").partitionBy("batch_date").save(

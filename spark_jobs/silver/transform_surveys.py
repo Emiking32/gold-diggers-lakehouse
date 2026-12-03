@@ -1,25 +1,13 @@
-"""Silver transformation & quarantine skeleton for survey responses and exploded answers.
-
-TODO (Student Deliverable):
-1. Deduplicate survey submissions by `survey_id`.
-2. Derive `enps_category` (`Promoter`: 9-10, `Passive`: 7-8, `Detractor`: 0-6) and
-   write response-level records to `silver/silver_survey_responses`.
-3. `explode()` the 10-element `answers` array and join with `bronze/survey_questions`.
-4. Quarantine answers violating `[scale_min, scale_max]` bounds (e.g., `-1`, `11`)
-   to `silver_quarantine/survey_answers` with `dq_reasons`.
-5. Flag blank/NULL `written_answer` cleanly with `has_written_comment: boolean`
-   and write valid exploded answers to `silver/silver_survey_answers`.
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.3, 3.5, 4.2.B.7) and `docs/SANITY_CHECKS.md`.
-"""
-
 from __future__ import annotations
 
 import argparse
 
+from delta.tables import DeltaTable
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
+from spark_jobs.silver._batch import batch, rank, read, replace, split
 
 
 def run(
@@ -28,8 +16,104 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
-    """TODO: Build `silver/silver_survey_responses` and `silver/silver_survey_answers`."""
-    raise NotImplementedError("TODO: Implement Silver survey transformation.")
+    root = get_lakehouse_root(lakehouse_root)
+    if not DeltaTable.isDeltaTable(spark, join_path(root, "bronze", "employee_surveys")):
+        return
+
+    raw = batch(read(spark, root, "bronze", "employee_surveys"), batch_date)
+    valid_ids, invalid_ids = split(
+        raw, F.when(F.col("survey_id").isNull(), F.lit("missing_survey_id"))
+    )
+    ranked = rank(valid_ids, "survey_id", F.col("submitted_at").asc_nulls_last())
+    duplicates = (
+        ranked.filter("_rank > 1")
+        .drop("_rank")
+        .withColumn("dq_reasons", F.array(F.lit("duplicate_survey_id")))
+    )
+    unique = ranked.filter("_rank = 1").drop("_rank")
+    submissions = unique.withColumns(
+        {
+            "_score": F.expr("try_cast(enps_score as int)"),
+            "_submitted": F.expr("try_cast(submitted_at as timestamp)"),
+            "_answers": F.from_json(
+                "answers",
+                "array<struct<question_id:string,dimension:string,numeric_score:int,written_answer:string>>",
+            ),
+        }
+    )
+    responses, bad_responses = split(
+        submissions,
+        F.when(F.col("emp_id").isNull(), F.lit("missing_emp_id")),
+        F.when(F.col("_submitted").isNull(), F.lit("invalid_submission_timestamp")),
+        F.when(
+            F.col("_score").isNull() | ~F.col("_score").between(0, 10),
+            F.lit("invalid_enps_score"),
+        ),
+        F.when(
+            F.col("_answers").isNull() | (F.size("_answers") != 10), F.lit("invalid_answer_array")
+        ),
+    )
+    responses = responses.withColumn(
+        "enps_category",
+        F.when(F.col("_score") >= 9, "Promoter")
+        .when(F.col("_score") >= 7, "Passive")
+        .otherwise("Detractor"),
+    )
+    questions = read(spark, root, "bronze", "survey_questions").select(
+        "question_id",
+        "dimension",
+        F.col("scale_min").cast("int").alias("scale_min"),
+        F.col("scale_max").cast("int").alias("scale_max"),
+        "prompt_text",
+    )
+    # Score the individual answers even if the submission-level eNPS value was invalid.
+    answers = submissions.select(
+        "survey_id", "emp_id", "_batch_date", F.explode("_answers").alias("answer")
+    )
+    answers = (
+        answers.select(
+            "survey_id",
+            "emp_id",
+            "_batch_date",
+            "answer.question_id",
+            "answer.numeric_score",
+            "answer.written_answer",
+        )
+        .join(F.broadcast(questions), "question_id", "left")
+        .withColumn(
+            "has_written_comment", F.coalesce(F.length(F.trim("written_answer")) > 0, F.lit(False))
+        )
+    )
+    valid, rejected = split(
+        answers,
+        F.when(F.col("emp_id").isNull(), F.lit("missing_emp_id")),
+        F.when(F.col("scale_min").isNull(), F.lit("unknown_question")),
+        F.when(
+            F.col("numeric_score").isNull()
+            | ~F.col("numeric_score").between(F.col("scale_min"), F.col("scale_max")),
+            F.lit("score_out_of_bounds"),
+        ),
+    )
+    replace(
+        responses.drop("answers", "_answers", "enps_score", "submitted_at")
+        .withColumnRenamed("_score", "enps_score")
+        .withColumnRenamed("_submitted", "submitted_at"),
+        root,
+        "silver",
+        "silver_survey_responses",
+        batch_date,
+    )
+    replace(valid, root, "silver", "silver_survey_answers", batch_date)
+    replace(
+        bad_responses.drop("_answers", "_score", "_submitted")
+        .unionByName(invalid_ids)
+        .unionByName(duplicates),
+        root,
+        "silver_quarantine",
+        "survey_responses",
+        batch_date,
+    )
+    replace(rejected, root, "silver_quarantine", "survey_answers", batch_date)
 
 
 def parse_args() -> argparse.Namespace:

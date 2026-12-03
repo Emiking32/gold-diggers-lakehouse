@@ -2,8 +2,9 @@
 
 from datetime import date
 
+from delta.tables import DeltaTable
 from pyspark.errors import AnalysisException
-from pyspark.sql import DataFrame, DataFrameReader
+from pyspark.sql import DataFrame, DataFrameReader, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, StructType
 
@@ -51,8 +52,12 @@ def write_bronze(
     day: date,
     *,
     daily: bool = True,
+    spark: SparkSession | None = None,
 ) -> None:
+    target = join_path(lakehouse_root, "bronze", table)
     if raw is None:
+        if spark is not None and DeltaTable.isDeltaTable(spark, target):
+            DeltaTable.forPath(spark, target).delete(f"_batch_date = DATE '{day}'")
         return
 
     bronze = (
@@ -65,4 +70,4 @@ def write_bronze(
         writer = writer.partitionBy("_batch_date").option(
             "replaceWhere", f"_batch_date = DATE '{day}'"
         )
-    writer.save(join_path(lakehouse_root, "bronze", table))
+    writer.save(target)
