@@ -149,9 +149,6 @@ uv run --no-project --with ruff ruff format --check .
 - Reference Bronze → Silver mini-pipeline for **`clients`** (`ingest_clients.py` & `transform_clients.py`), `dq_audit_results` schema/writer (`dq/framework.py`), and unit tests (`tests/test_clients_pipeline.py`)
 - Parameterized Airflow DAG skeleton (`dags/medallion_daily_dag.py`) and Streamlit overview skeleton (`reporting/app.py`)
 
-### Student Deliverables (`TODO`)
-1. **Bronze Ingestion:** Implement `ingest_reference.py`, `ingest_hr.py`, `ingest_finance.py`, and `ingest_crm_surveys.py` with idempotent `_batch_date` partitioning.
-2. **Silver Transformations & Quarantine:** Implement `employees` SCD Type 2, `timesheets` dedup/quarantine, `fx_rates` calendar spine + LOCF, `invoices` & `expenses` EU date parsing + FX normalization + orphan quarantine, `crm_events` skew-mitigated join (with Spark UI evidence in `docs/architecture.md`), and `employee_surveys` explode + bounds checks.
-3. **Gold Data Marts:** Implement all 5 Gold tables (`gold_project_profitability`, `gold_department_finance`, `gold_client_engagement`, `gold_hr_enps_analytics`, `gold_employee_churn_features`).
-4. **Data Quality Gates:** Implement full Hard/Soft checks in `dq/checks.py` and wire `dq_*_gate` tasks in Airflow.
-5. **Orchestration & Reporting:** Wire all tasks in `dags/medallion_daily_dag.py`, build the 4 views in `reporting/app.py`, add tests in `tests/`, and complete `docs/architecture.md` and `docs/runbook.md`.
+### Project status
+
+Bronze loads all ten inputs. Silver has jobs for clients, projects, daily FX rates, invoices, expenses, CRM events, and survey responses and answers. The daily DAG runs the available jobs and their data quality checks. Employee history and Silver timesheets are assigned to Cherry. Gold marts, Gold checks, and reporting still need implementation. See the runbook for verification work.

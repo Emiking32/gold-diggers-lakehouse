@@ -54,10 +54,7 @@ from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_sessio
 SUPPORTED_CURRENCIES = ("EUR", "USD", "CZK")
 MAX_QUARANTINE_RATIO = 0.08
 
-# Reference table used for the orphan-project check. Switch to
-# ("silver", "silver_projects") once the team has a Silver projects table.
-PROJECTS_TABLE = ("bronze", "projects")
-
+PROJECTS_TABLE = ("silver", "silver_projects")
 
 # --------------------------------------------------------------------------- helpers
 
@@ -72,8 +69,14 @@ def _parse_mixed_date(column_name: str) -> Column:
     """Parse `YYYY-MM-DD` or `DD.MM.YYYY`; anything else becomes NULL."""
     value = F.trim(F.col(column_name).cast("string"))
     return (
-        F.when(value.rlike(r"^\d{4}-\d{2}-\d{2}$"), F.to_date(value, "yyyy-MM-dd"))
-        .when(value.rlike(r"^\d{2}\.\d{2}\.\d{4}$"), F.to_date(value, "dd.MM.yyyy"))
+        F.when(
+            value.rlike(r"^\d{4}-\d{2}-\d{2}$"),
+            F.try_to_timestamp(value, F.lit("yyyy-MM-dd")).cast("date"),
+        )
+        .when(
+            value.rlike(r"^\d{2}\.\d{2}\.\d{4}$"),
+            F.try_to_timestamp(value, F.lit("dd.MM.yyyy")).cast("date"),
+        )
         .otherwise(F.lit(None).cast("date"))
     )
 
@@ -131,14 +134,13 @@ def _read_bronze_batch(spark: SparkSession, lakehouse: str, table: str, batch_da
 
 def _replace_partition(df: DataFrame, path: str, batch_date: str) -> None:
     """Replace only the `_batch_date` partition (idempotent re-runs)."""
-    spark = df.sparkSession
-    predicate = f"_batch_date = DATE '{batch_date}'"
-    if DeltaTable.isDeltaTable(spark, path):
-        DeltaTable.forPath(spark, path).delete(predicate)
-        if not df.isEmpty():
-            df.write.format("delta").mode("append").partitionBy("_batch_date").save(path)
-    else:
-        df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(path)
+    (
+        df.write.format("delta")
+        .mode("overwrite")
+        .partitionBy("_batch_date")
+        .option("replaceWhere", f"_batch_date = DATE '{batch_date}'")
+        .save(path)
+    )
 
 
 def _ratio_check(
@@ -253,41 +255,52 @@ def transform_invoices(
         .withColumn("currency", F.upper(_clean_str("currency")))
         .withColumn("issued_at", _clean_str("issued_at"))
         .withColumn("paid_at", _clean_str("paid_at"))
-        .withColumn("amount", F.col("amount").cast("double"))
+        .withColumn("amount", F.expr("try_cast(amount as double)"))
         .withColumn("issued_date", _parse_mixed_date("issued_at"))
         .withColumn("paid_date", _parse_mixed_date("paid_at"))
-        .join(
-            F.broadcast(projects_df),
-            F.col("project_id") == F.col("_known_project_id"),
-            "left",
-        )
     )
+
+    project_match = F.col("project_id") == F.col("_known_project_id")
+    known = typed_df.join(F.broadcast(projects_df), project_match, "left_semi").withColumn(
+        "_orphan", F.lit(False)
+    )
+    unknown = typed_df.join(F.broadcast(projects_df), project_match, "left_anti").withColumn(
+        "_orphan", F.lit(True)
+    )
+    typed_df = known.unionByName(unknown)
 
     # Defensive dedup: one row per inv_id (none expected in the source data).
     dedup_window = Window.partitionBy("inv_id").orderBy(
-        F.col("_ingested_at").desc(), F.col("amount").asc()
+        F.col("amount").asc_nulls_last(),
+        "project_id",
+        "client_id",
+        "currency",
+        "issued_at",
+        "paid_at",
+        "_source_file",
     )
     evaluated_df = (
         typed_df.withColumn("_rn", F.row_number().over(dedup_window))
         .withColumn(
             "dq_reasons",
             _reasons(
+                (F.col("inv_id").isNull(), "missing_inv_id"),
                 (F.col("inv_id").isNotNull() & (F.col("_rn") > 1), "duplicate_inv_id"),
                 (F.col("project_id").isNull(), "missing_project_id"),
                 (
-                    F.col("project_id").isNotNull() & F.col("_known_project_id").isNull(),
+                    F.col("project_id").isNotNull() & F.col("_orphan"),
                     "orphan_project_id",
                 ),
                 (F.col("issued_date").isNull(), "invalid_issued_at"),
                 (F.col("paid_at").isNotNull() & F.col("paid_date").isNull(), "invalid_paid_at"),
-                (F.col("amount").isNull(), "invalid_amount"),
+                (F.col("amount").isNull() | F.isnan("amount"), "invalid_amount"),
                 (
                     F.col("currency").isNull() | ~F.col("currency").isin(*SUPPORTED_CURRENCIES),
                     "unsupported_currency",
                 ),
             ),
         )
-        .drop("_rn", "_known_project_id")
+        .drop("_rn", "_orphan")
         .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
     )
 
@@ -360,7 +373,7 @@ def transform_expenses(
         .withColumn("department", _clean_str("department"))
         .withColumn("category", _clean_str("category"))
         .withColumn("currency", F.upper(_clean_str("currency")))
-        .withColumn("amount", _clean_str("amount").cast("double"))
+        .withColumn("amount", F.expr("try_cast(amount as double)"))
         .withColumn("expense_date", _parse_mixed_date("expense_date"))
     )
 
@@ -369,6 +382,9 @@ def transform_expenses(
         F.col("amount").asc_nulls_last(),
         F.col("department").asc_nulls_last(),
         F.col("category").asc_nulls_last(),
+        "currency",
+        "expense_date",
+        "_source_file",
     )
     evaluated_df = (
         typed_df.withColumn("_rn", F.row_number().over(dedup_window))
@@ -377,7 +393,7 @@ def transform_expenses(
             _reasons(
                 (F.col("exp_id").isNull(), "missing_exp_id"),
                 (F.col("exp_id").isNotNull() & (F.col("_rn") > 1), "duplicate_exp_id"),
-                (F.col("amount").isNull(), "invalid_amount"),
+                (F.col("amount").isNull() | F.isnan("amount"), "invalid_amount"),
                 (F.col("expense_date").isNull(), "invalid_expense_date"),
                 (
                     F.col("currency").isNull() | ~F.col("currency").isin(*SUPPORTED_CURRENCIES),

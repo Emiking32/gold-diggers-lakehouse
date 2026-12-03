@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 
 from pyspark.sql import SparkSession
 
@@ -43,10 +44,10 @@ def run(
         "employee_surveys",
         day,
         "part-000.jsonl",
-        optional=True,
+        optional=not (date(2026, 1, 9) <= day <= date(2026, 1, 16)),
     )
     write_bronze(events, lakehouse, "crm_events", day)
-    write_bronze(surveys, lakehouse, "employee_surveys", day)
+    write_bronze(surveys, lakehouse, "employee_surveys", day, spark=spark)
 
 
 def parse_args() -> argparse.Namespace:
