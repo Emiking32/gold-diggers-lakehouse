@@ -40,29 +40,30 @@ flowchart LR
 
 ## 3. SCD Type 2 Design (`silver_employees_scd2`)
 
-<!-- TODO: Document your SCD Type 2 design in detail:
-1. Interval convention: Closed `[valid_from, valid_to]` vs. Half-open `[valid_from, valid_to)` and what sentinel value (e.g. `9999-12-31` or `NULL`) is used for `is_current = true`.
-2. Tracked attributes (`department`, `role`, `hourly_rate_eur`, `is_active`, `termination_date`, `churn_type`).
-3. How consecutive snapshots without attribute changes are collapsed or skipped.
-4. Exact point-in-time join predicate used in `gold_project_profitability` when joining `silver_timesheets` on `work_date`.
--->
-
-- **Interval Convention:** <!-- TODO: Closed or Half-open -->
-- **Open-End Sentinel:** <!-- TODO: e.g. 9999-12-31 or NULL -->
+- **Interval Convention:** Half-open `[valid_from, valid_to)`. An interval includes `valid_from` and excludes `valid_to`.
+- **Open-End Sentinel:** `valid_to = NULL` and `is_current = true` identify the latest version. Historical rows have a non-null `valid_to` and `is_current = false`.
+- **Tracked Attributes:** `department`, `role`, `hourly_rate_eur`, `is_active`, `termination_date`, and `churn_type`. Comparisons are null-safe; for example, `NULL` to a value or a value to `NULL` creates a version change.
+- **Untracked Attributes:** `full_name`, `seniority_level`, `hire_date`, `last_promotion_date`, `work_mode`, `distance_km`, and `manager_id` are cleansed and retained, but they do not split SCD history. When only an untracked attribute changes in consecutive Bronze snapshots, the latest value refreshes the current version in place. Historical snapshots remain unchanged unless a tracked attribute also changes.
+- **Snapshot Collapse:** Consecutive snapshots with the same tracked tuple do not create another version. The employee is represented once for that unchanged period.
+- **Deterministic Deduplication:** Within the same employee and `snapshot_date`, rows are ordered by `_ingested_at` descending, `_source_file` ascending, and a SHA-256 hash of the normalized snapshot payload ascending. This remains stable when ingestion timestamps and source filenames are identical.
+- **History Rebuild:** The job rebuilds all employee timelines from valid Bronze snapshots through the later of the requested batch date and the latest date recorded in Silver. That upper bound preserves later history during a historical rerun. After the DQ gate passes, the job overwrites the employee Silver table in one Delta transaction.
+- **Correction Behavior:** Rerunning or correcting one `_batch_date` replaces that date's quarantine partition and includes the correction in the next history rebuild.
 - **Point-in-Time Join Condition:**
   ```sql
-  -- TODO: Paste your exact SQL / PySpark join predicate between silver_timesheets and silver_employees_scd2
+  ts.emp_id = emp.emp_id
+  AND ts.work_date >= emp.valid_from
+  AND (emp.valid_to IS NULL OR ts.work_date < emp.valid_to)
   ```
 
 ---
 
 ## 4. Near-Duplicate Tie-Breaker Policy
 
-<!-- TODO: Document your deterministic tie-breaker rule (`Window.partitionBy(id).orderBy(...)`) for resolving exact and near-duplicates in `timesheets` (`ts_id`), `expenses` (`exp_id`), and `employee_surveys` (`survey_id`). Explain why it is deterministic across re-runs. -->
+<!-- TODO: Document your deterministic tie-breaker rule (`Window.partitionBy(id).orderBy(...)`) for resolving exact and near-duplicates in `expenses` (`exp_id`), and `employee_surveys` (`survey_id`). Explain why it is deterministic across re-runs. -->
 
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
-| `timesheets` | `ts_id` | <!-- TODO --> | <!-- TODO --> |
+| `timesheets` | `ts_id` | Batch date descending, then validation reason count, hours, work date, source file, and SHA-256 of the normalized payload ascending, followed by ingestion timestamp descending. Null hours, work dates, sources, and timestamps sort last. | The latest processed batch wins across dates. Within that batch, valid candidates rank first and ties resolve from the normalized payload and ingestion metadata. |
 | `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
 | `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
 
@@ -111,3 +112,12 @@ flowchart LR
 ## 7. Orchestration & Reporting Layer Design
 
 <!-- TODO: Summarize your Airflow DAG schedule, task dependencies, retry/timeout policies, Gold mart refresh pattern, and how DuckDB reads Delta tables in Streamlit. -->
+
+---
+
+## Timesheet Design
+
+- A run validates the current Bronze partition and leaves published winners from newer dates in place. If the run removes a winning key from its own date, it looks for the latest remaining candidate in earlier processed Bronze partitions. Existing outputs and timesheet audit records identify processed dates.
+- Silver timesheets and timesheet quarantine hold the current outcome for each key and new tables are partitioned by `_batch_date`. Each Delta write replaces the affected keys across batch dates, including when a replacement is empty. Batch runs should be serialized because Silver and quarantine commit in separate Delta transactions.
+- Employee versions are matched on `work_date >= valid_from` and `valid_to IS NULL OR work_date < valid_to`. For work before the latest retrospective version starts, its corrected termination date takes precedence over the matched version's termination date. A retrospective version records a termination date earlier than its own `valid_from`. Days at or after the effective termination date are quarantined. An unmatched employee can pass the other checks.
+- After an employee history correction, rerun the affected timesheet batch dates. The job reports a warning when more than 8% of the daily deduplicated candidates are quarantined.

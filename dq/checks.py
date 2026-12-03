@@ -7,7 +7,7 @@ Each function should return a `DQCheckResult` from `dq.framework`.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Sequence
 
 from pyspark.sql import DataFrame
@@ -81,5 +81,21 @@ def check_quarantine_ratio(
     table_name: str,
     severity: str = "WARN",
 ) -> DQCheckResult:
-    """TODO: Emit WARN when quarantined_count / (valid_count + quarantined_count) > max_ratio."""
-    raise NotImplementedError("TODO: Implement check_quarantine_ratio in dq/checks.py")
+    """Emit WARN when the quarantine ratio exceeds the configured threshold."""
+    parsed_date = date.fromisoformat(batch_date) if isinstance(batch_date, str) else batch_date
+    total_count = valid_count + quarantined_count
+    ratio = quarantined_count / total_count if total_count else 0.0
+    exceeds_threshold = ratio > max_ratio
+
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=parsed_date,
+        layer=layer,
+        table_name=table_name,
+        check_name="quarantine_ratio",
+        severity=severity.upper(),
+        status="WARN" if exceeds_threshold else "PASS",
+        failed_count=1 if exceeds_threshold else 0,
+        total_count=total_count,
+        checked_at=datetime.now(timezone.utc),
+    )
