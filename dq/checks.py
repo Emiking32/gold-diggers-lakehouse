@@ -1,5 +1,7 @@
 """Reusable hard and soft validation rules."""
 
+from __future__ import annotations
+
 from datetime import date, datetime, timezone
 
 from pyspark.sql import functions as F
@@ -59,15 +61,30 @@ def check_zero_null_eur(df, eur_column, **scope):
     )
 
 
+
 def check_quarantine_ratio(
-    valid_count, quarantined_count, *, max_ratio=0.08, severity="WARN", **scope
-):
-    total = valid_count + quarantined_count
+    valid_count: int,
+    quarantined_count: int,
+    *,
+    max_ratio: float = 0.08,
+    run_id: str,
+    batch_date: str | date,
+    layer: str = "silver",
+    table_name: str,
+    severity: str = "WARN",
+) -> DQCheckResult:
+    """Check whether the quarantine ratio exceeds the threshold."""
+    total_count = valid_count + quarantined_count
+    ratio = quarantined_count / total_count if total_count else 0.0
+
     return result(
         "quarantine_ratio",
         quarantined_count,
-        total,
-        severity=severity,
-        triggered=total > 0 and quarantined_count / total > max_ratio,
-        **scope,
+        total_count,
+        run_id=run_id,
+        batch_date=batch_date,
+        layer=layer,
+        table_name=table_name,
+        severity=severity.upper(),
+        triggered=ratio > max_ratio,
     )

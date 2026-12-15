@@ -62,20 +62,34 @@ with DAG(
         bash_command='python /opt/workspace/scripts/check_landing_batch.py "{{ ds }}"',
     )
     run_arg = '--run-id "{{ run_id }}"'
-
     with TaskGroup(group_id="bronze_ingest") as bronze_ingest:
         for domain in ("clients", "reference", "hr", "finance", "crm_surveys"):
             _spark_task(f"ingest_{domain}", f"spark_jobs/bronze/ingest_{domain}.py")
 
-    dq_bronze_gate = _spark_task("dq_bronze_gate", "dq/run_gate.py", f"--layer bronze {run_arg}")
+    dq_bronze_gate = _spark_task(
+        "dq_bronze_gate", "dq/run_gate.py", f"--layer bronze {run_arg}"
+    )
 
     with TaskGroup(group_id="silver_transform") as silver_transform:
         clients = _spark_task(
             "transform_clients", "spark_jobs/silver/transform_clients.py", run_arg
         )
-        projects = _spark_task("transform_projects", "spark_jobs/silver/transform_projects.py")
-        # Cherry will wire employee history and timesheets when both jobs are ready.
-        fx = _spark_task("transform_fx_rates", "spark_jobs/silver/transform_fx_rates.py", run_arg)
+        projects = _spark_task(
+            "transform_projects", "spark_jobs/silver/transform_projects.py"
+        )
+        employees = _spark_task(
+            "transform_employees_scd2",
+            "spark_jobs/silver/transform_employees_scd2.py",
+            run_arg,
+        )
+        fx = _spark_task(
+            "transform_fx_rates", "spark_jobs/silver/transform_fx_rates.py", run_arg
+        )
+        timesheets = _spark_task(
+            "transform_timesheets",
+            "spark_jobs/silver/transform_timesheets.py",
+            run_arg,
+        )
         finance = _spark_task(
             "transform_invoices_expenses",
             "spark_jobs/silver/transform_invoices_expenses.py",
@@ -84,12 +98,18 @@ with DAG(
         crm = _spark_task(
             "transform_crm_events", "spark_jobs/silver/transform_crm_events.py", run_arg
         )
-        _spark_task("transform_surveys", "spark_jobs/silver/transform_surveys.py", run_arg)
+        _spark_task(
+            "transform_surveys", "spark_jobs/silver/transform_surveys.py", run_arg
+        )
 
         clients >> [projects, crm, fx]
+        [employees, projects] >> timesheets
         [fx, projects] >> finance
 
-    dq_silver_gate = _spark_task("dq_silver_gate", "dq/run_gate.py", f"--layer silver {run_arg}")
+    dq_silver_gate = _spark_task(
+        "dq_silver_gate", "dq/run_gate.py", f"--layer silver {run_arg}"
+    )
+
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
