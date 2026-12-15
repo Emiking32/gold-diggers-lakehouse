@@ -61,7 +61,6 @@ def check_zero_null_eur(df, eur_column, **scope):
     )
 
 
-
 def check_quarantine_ratio(
     valid_count: int,
     quarantined_count: int,
