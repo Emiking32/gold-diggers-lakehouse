@@ -88,3 +88,13 @@ def test_weekend_batch_date_is_filled_from_friday(spark, tmp_path: Path) -> None
 
     assert df.count() == 3  # Fri, Sat, Sun
     assert {r["rate"] for r in df.collect()} == {25.07}
+
+
+def test_missing_weekday_is_filled_from_previous_quote(spark, tmp_path: Path) -> None:
+    lakehouse = tmp_path / "lakehouse"
+    _write_bronze_fx(spark, lakehouse, [("2026-01-05", "EUR", "USD", 1.08)])
+    df = transform_fx_rates(spark, "2026-01-06", str(lakehouse), run_id="weekday-gap")
+    tuesday = df.filter("rate_date = DATE '2026-01-06'").first()
+    assert tuesday["rate"] == 1.08
+    assert tuesday["source_rate_date"] == date(2026, 1, 5)
+    assert tuesday["is_forward_filled"] is True

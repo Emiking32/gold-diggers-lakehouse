@@ -28,11 +28,13 @@ import argparse
 import uuid
 from datetime import date
 
+from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
+from spark_jobs.silver._batch import batch, replace, split
 
 
 def transform_fx_rates(
@@ -50,25 +52,58 @@ def transform_fx_rates(
     silver_path = join_path(resolved_lakehouse, "silver", "silver_fx_rates_daily")
     audit_path = join_path(resolved_lakehouse, "dq", "dq_audit_results")
 
+    if DeltaTable.isDeltaTable(spark, silver_path):
+        latest_date = (
+            spark.read.format("delta").load(silver_path).agg(F.max("rate_date")).first()[0]
+        )
+        if latest_date is not None:
+            end_date = max(end_date, latest_date)
+
     # 1. Type the raw Bronze columns and keep one rate per (date, pair).
     latest_first = Window.partitionBy("rate_date", "currency_from", "currency_to").orderBy(
-        F.col("_ingested_at").desc()
+        F.col("_ingested_at").desc(), F.col("rate").asc(), F.col("_source_file").asc()
     )
-    rates_df = (
-        spark.read.format("delta")
-        .load(bronze_path)
-        .select(
-            F.to_date(F.trim(F.col("rate_date").cast("string"))).alias("rate_date"),
-            F.upper(F.trim(F.col("currency_from"))).alias("currency_from"),
-            F.upper(F.trim(F.col("currency_to"))).alias("currency_to"),
-            F.col("rate").cast("double").alias("rate"),
-            F.col("_ingested_at"),
-        )
-        .filter(F.col("rate_date").isNotNull() & F.col("rate").isNotNull())
-        .filter(F.col("rate_date") <= F.lit(end_date))
-        .withColumn("_rn", F.row_number().over(latest_first))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn", "_ingested_at")
+    raw = spark.read.format("delta").load(bronze_path)
+    typed = raw.withColumns(
+        {
+            "rate_date": F.expr("try_cast(rate_date as date)"),
+            "currency_from": F.upper(F.trim("currency_from")),
+            "currency_to": F.upper(F.trim("currency_to")),
+            "rate": F.expr("try_cast(rate as double)"),
+        }
+    )
+    currencies = ("EUR", "USD", "CZK")
+    valid, rejected = split(
+        typed,
+        F.when(
+            F.col("rate_date").isNull() | (F.col("rate_date") != F.col("_batch_date")),
+            "invalid_rate_date",
+        ),
+        F.when(F.col("rate").isNull() | F.isnan("rate") | (F.col("rate") <= 0), "invalid_rate"),
+        F.when(
+            F.col("currency_from").isNull()
+            | F.col("currency_to").isNull()
+            | ~F.col("currency_from").isin(*currencies)
+            | ~F.col("currency_to").isin(*currencies)
+            | (F.col("currency_from") == F.col("currency_to")),
+            "invalid_currency_pair",
+        ),
+    )
+    ranked = valid.withColumn("_rn", F.row_number().over(latest_first))
+    duplicates = (
+        ranked.filter("_rn > 1")
+        .drop("_rn")
+        .withColumn("dq_reasons", F.array(F.lit("duplicate_fx_quote")))
+    )
+    replace(
+        batch(rejected.unionByName(duplicates), batch_date),
+        resolved_lakehouse,
+        "silver_quarantine",
+        "fx_rates",
+        batch_date,
+    )
+    rates_df = ranked.filter((F.col("_rn") == 1) & (F.col("rate_date") <= F.lit(end_date))).select(
+        "rate_date", "currency_from", "currency_to", "rate"
     )
 
     start_date = rates_df.agg(F.min("rate_date")).first()[0]
@@ -110,7 +145,7 @@ def transform_fx_rates(
         )
     )
 
-    # 5. Full rebuild -> running the same batch_date twice gives the same table.
+    # Rebuild history through the latest published day, including on an older replay.
     (
         silver_df.write.format("delta")
         .mode("overwrite")

@@ -1,73 +1,64 @@
-"""Student Data Quality check skeletons.
-
-TODO: Implement the full Bronze, Silver, and Gold DQ rule suite defined in
-`docs/STUDENT_ASSIGNMENT.md` (Section 4.3) and `docs/SANITY_CHECKS.md`.
-Each function should return a `DQCheckResult` from `dq.framework`.
-"""
+"""Reusable hard and soft validation rules."""
 
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from typing import Sequence
 
-from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
 
 from dq.framework import DQCheckResult
 
 
-def check_unique_key(
-    df: DataFrame,
-    key_columns: Sequence[str],
+def result(
+    check_name,
+    failed_count,
+    total_count,
     *,
-    run_id: str,
-    batch_date: str | date,
-    layer: str,
-    table_name: str,
-    severity: str = "ERROR",
-) -> DQCheckResult:
-    """TODO: Verify uniqueness of primary/composite keys (e.g. `(emp_id, valid_from)`)."""
-    raise NotImplementedError("TODO: Implement check_unique_key in dq/checks.py")
+    run_id,
+    batch_date,
+    layer,
+    table_name,
+    severity="ERROR",
+    triggered=None,
+):
+    failed = bool(failed_count) if triggered is None else triggered
+    return DQCheckResult(
+        run_id,
+        date.fromisoformat(batch_date) if isinstance(batch_date, str) else batch_date,
+        layer,
+        table_name,
+        check_name,
+        severity,
+        ("WARN" if severity == "WARN" else "FAIL") if failed else "PASS",
+        failed_count,
+        total_count,
+        datetime.now(timezone.utc),
+    )
 
 
-def check_non_empty_partition(
-    df: DataFrame,
-    *,
-    run_id: str,
-    batch_date: str | date,
-    layer: str,
-    table_name: str,
-    allow_weekends_empty: bool = False,
-    severity: str = "ERROR",
-) -> DQCheckResult:
-    """TODO: Verify mandatory partitions contain >0 rows (accounting for weekend fx_rates)."""
-    raise NotImplementedError("TODO: Implement check_non_empty_partition in dq/checks.py")
+def check_unique_key(df, key_columns, **scope):
+    duplicates = df.groupBy(*key_columns).count().filter("count > 1")
+    failed = duplicates.agg(F.sum(F.col("count") - 1)).first()[0] or 0
+    return result("unique_" + "_".join(key_columns), failed, df.count(), **scope)
 
 
-def check_scd2_no_overlaps(
-    df: DataFrame,
-    *,
-    run_id: str,
-    batch_date: str | date,
-    layer: str = "silver",
-    table_name: str = "silver_employees_scd2",
-    severity: str = "ERROR",
-) -> DQCheckResult:
-    """TODO: Verify no overlapping [valid_from, valid_to] intervals per emp_id."""
-    raise NotImplementedError("TODO: Implement check_scd2_no_overlaps in dq/checks.py")
+def check_non_empty_partition(df, *, allow_weekends_empty=False, **scope):
+    day = scope["batch_date"]
+    day = date.fromisoformat(day) if isinstance(day, str) else day
+    total = df.filter(F.col("_batch_date") == F.lit(day)).count()
+    allowed = allow_weekends_empty and day.weekday() >= 5
+    return result("non_empty_partition", int(total == 0 and not allowed), total, **scope)
 
 
-def check_zero_null_eur(
-    df: DataFrame,
-    eur_column: str,
-    *,
-    run_id: str,
-    batch_date: str | date,
-    layer: str,
-    table_name: str,
-    severity: str = "ERROR",
-) -> DQCheckResult:
-    """TODO: Verify zero NULL EUR amounts after FX conversion (invoices & expenses)."""
-    raise NotImplementedError("TODO: Implement check_zero_null_eur in dq/checks.py")
+def check_scd2_no_overlaps(df, **scope):
+    """Check employee history once the SCD2 job is integrated."""
+    raise NotImplementedError("Implement the SCD2 interval check with the employee history job.")
+
+
+def check_zero_null_eur(df, eur_column, **scope):
+    return result(
+        "zero_null_eur", df.filter(F.col(eur_column).isNull()).count(), df.count(), **scope
+    )
 
 
 def check_quarantine_ratio(
@@ -81,21 +72,18 @@ def check_quarantine_ratio(
     table_name: str,
     severity: str = "WARN",
 ) -> DQCheckResult:
-    """Emit WARN when the quarantine ratio exceeds the configured threshold."""
-    parsed_date = date.fromisoformat(batch_date) if isinstance(batch_date, str) else batch_date
+    """Check whether the quarantine ratio exceeds the threshold."""
     total_count = valid_count + quarantined_count
     ratio = quarantined_count / total_count if total_count else 0.0
-    exceeds_threshold = ratio > max_ratio
 
-    return DQCheckResult(
+    return result(
+        "quarantine_ratio",
+        quarantined_count,
+        total_count,
         run_id=run_id,
-        batch_date=parsed_date,
+        batch_date=batch_date,
         layer=layer,
         table_name=table_name,
-        check_name="quarantine_ratio",
         severity=severity.upper(),
-        status="WARN" if exceeds_threshold else "PASS",
-        failed_count=1 if exceeds_threshold else 0,
-        total_count=total_count,
-        checked_at=datetime.now(timezone.utc),
+        triggered=ratio > max_ratio,
     )

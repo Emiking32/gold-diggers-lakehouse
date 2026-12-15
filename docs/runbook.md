@@ -147,4 +147,18 @@ docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipel
   docker compose down -v
   docker compose up -d --build
   ```
-- <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
+- <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekday FX gaps and missing prior quotes, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
+
+## 8. Bronze and Silver sample audit
+
+A missing FX delivery is allowed on any date. An absent weekday delivery is recorded as a Bronze warning. Silver carries forward the last available rate for each pair and requires all six pairs and zero null rates. A first-day gap with no earlier quotes still fails because there is no rate Silver can use. The targeted missing-weekday Spark test passed in Docker.
+
+Run the January 1?14 sample, replay January 14, and compare the results in a new local audit directory:
+
+```powershell
+docker compose exec -T spark-master /opt/spark/bin/spark-submit --master "local[4]" --driver-memory 1g --conf spark.ui.showConsoleProgress=false /opt/workspace/scripts/verify_bronze_silver.py --root /opt/workspace/lakehouse/audit-my-run
+```
+
+This branch audits the shared jobs. Cherry?s employee-history and Silver timesheet jobs will be added to the audit when they are integrated. The audit compares counts and row checksums for Bronze, Silver, quarantine, and DQ across the entire sample. It excludes generated timestamps and run IDs from the checksum. Use a new directory name for each run. Add `--crm-only` for the Spark UI comparison on the January 1?14 landing data without running the other jobs.
+
+The shared jobs were exercised in the January 1?14 Docker sample. The outputs included 84 daily exchange rates, 4,402 valid invoices, 6,552 expenses, and 42,507 CRM events. The January 14 replay preserved the table counts and checksums. The full Airflow backfill and holdout are still to be verified.

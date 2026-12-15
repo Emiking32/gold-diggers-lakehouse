@@ -30,11 +30,11 @@ flowchart LR
 | Layer | Path Pattern | Partition Column(s) | Write / Idempotency Strategy |
 | :--- | :--- | :--- | :--- |
 | **Bronze (Full Load)** | `lakehouse/bronze/<table>` | None | Overwrite snapshot |
-| **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | <!-- TODO: e.g. replaceWhere or delete + append --> |
-| **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
-| **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Delete `_batch_date` + append |
+| **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Delta replaceWhere on the requested date |
+| **Silver** | `lakehouse/silver/<table>` | `_batch_date` for daily facts and surveys | Replace the requested date. Overwrite full dimensions. Rebuild employee history from available snapshots and FX through the latest published day. |
+| **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Delta replaceWhere on the requested date |
 | **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
-| **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
+| **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delta merge by date, layer, table, and check name |
 
 ---
 
@@ -59,13 +59,11 @@ flowchart LR
 
 ## 4. Near-Duplicate Tie-Breaker Policy
 
-<!-- TODO: Document your deterministic tie-breaker rule (`Window.partitionBy(id).orderBy(...)`) for resolving exact and near-duplicates in `expenses` (`exp_id`), and `employee_surveys` (`survey_id`). Explain why it is deterministic across re-runs. -->
-
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
 | `timesheets` | `ts_id` | Batch date descending, then validation reason count, hours, work date, source file, and SHA-256 of the normalized payload ascending, followed by ingestion timestamp descending. Null hours, work dates, sources, and timestamps sort last. | The latest processed batch wins across dates. Within that batch, valid candidates rank first and ties resolve from the normalized payload and ingestion metadata. |
-| `expenses` | `exp_id` | `Window.partitionBy("exp_id").orderBy(amount ASC NULLS LAST, department ASC NULLS LAST, category ASC NULLS LAST)`, keep `row_number() = 1` | Orders only on business columns (never ingestion time or file order), so every re-run keeps the same row. Lowest amount is the conservative pick for near-duplicates (re-submitted copies with an inflated amount). The other copies go to `silver_quarantine/expenses` as `duplicate_exp_id`, so nothing is silently dropped. |
-| `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
+| `expenses` | `exp_id` | Within the requested `_batch_date`, `Window.partitionBy("exp_id").orderBy(amount ASC NULLS LAST, department ASC NULLS LAST, category ASC NULLS LAST, currency ASC, expense_date ASC, _source_file ASC)`, keep `row_number() = 1` for validation. | Lowest amount is the conservative pick for near-duplicates; additional business columns and source file break ties without relying on ingestion time. Extra copies go to `silver_quarantine/expenses` as `duplicate_exp_id`. Rows tied on all ordering fields are not further ordered. |
+| `employee_surveys` | `survey_id` | Within the requested `_batch_date`, rank by `submitted_at` ascending, nulls last, using the shared `rank` helper in `spark_jobs/silver/_batch.py`. | Keep the first-ranked submission for validation; quarantine extra copies in `silver_quarantine/survey_responses` as `duplicate_survey_id`. The helper’s secondary tie-breakers still need verification. |
 
 ---
 
@@ -73,34 +71,27 @@ flowchart LR
 
 `VIP_CORP_001` accounts for roughly **45%** of all `crm_events` rows, causing severe skew during distributed joins/aggregations against `silver_clients`.
 
-<!-- TODO: Document:
-1. Baseline skewed run behavior (what went wrong / long tail task durations).
-2. Skew mitigation technique implemented (e.g., Broadcast Join, Spark AQE skew join, or Key Salting — explain why and include Spark configs/salting factor).
-3. Before vs. After metrics from the Spark UI / Spark History Server (`http://localhost:18080`).
-4. Embed or link Spark UI screenshots saved under `docs/images/` (do not commit huge binaries if avoidable; keep compressed PNGs small).
--->
+The Silver CRM job broadcasts the small client lookup. Each worker gets a copy, so Spark can join events without shuffling them across partitions by client ID.
 
-### Before vs. After Skew Mitigation Metrics
+### Spark UI comparison
 
-| Metric | Unoptimized (Skewed Shuffle Join) | Optimized (Your Strategy) |
-| :--- | :---: | :---: |
-| **Strategy / Config** | Sort-Merge Join (default) | <!-- TODO --> |
-| **Stage Duration** | <!-- TODO --> | <!-- TODO --> |
-| **Max Task Duration vs. Median** | <!-- TODO --> | <!-- TODO --> |
-| **Max Shuffle Read Size per Task** | <!-- TODO --> | <!-- TODO --> |
-| **Spill (Memory / Disk)** | <!-- TODO --> | <!-- TODO --> |
+The December 3, 2026 run used Spark 3.5.5 in Docker with four local worker threads, eight shuffle partitions, and adaptive execution disabled for both plans. It compared the join on the same January 1–14 landing inputs. Both plans returned 42,507 rows and the same checksum of event ID and client tier.
 
-### Spark UI Screenshots
+| Spark UI metric | Sort-merge join, stage 3 | Broadcast join, stage 6 |
+| :--- | ---: | ---: |
+| Join stage duration | 3,944 ms | 2,824 ms |
+| Maximum task duration | 2,570 ms | 2,755 ms |
+| Median task duration | 2,010 ms | 2,342 ms |
+| Largest shuffle read per task | 165,014 bytes | 0 bytes |
+| Memory / disk spill | 0 / 0 bytes | 0 / 0 bytes |
 
-<!-- TODO: Add screenshots showing stage task summary / event timeline before and after optimization. -->
-- **Baseline (Skewed):** `<!-- TODO: add screenshot link -->`
-- **Optimized:** `<!-- TODO: add screenshot link -->`
+The final checksum stage still shuffled up to 335 bytes per task in the broadcast run. The join-stage shuffle was eliminated. The task times varied on this single local run. These figures come from the Spark UI REST API for application `local-1796305874191`. Its event log is available in the local Spark History Server. The plan and per-stage output are in `lakehouse/audit-dec03-crm/crm-evidence.json`.
 
 ---
 
 ## 6. Data Quality & Quarantine Architecture
 
-<!-- TODO: List all Hard (`severity = ERROR`) and Soft (`severity = WARN`) checks implemented across Bronze, Silver, and Gold, along with quarantine routing rules and threshold justifications. -->
+The Bronze gate checks required daily deliveries and metadata types. The Silver gate checks expected column types, missing and duplicate keys, daily FX coverage, and null EUR amounts. It records quarantine rates, duplicates, orphan invoices, and missing survey comments. Quarantine includes a list of reasons on each rejected row. The threshold is 8% for quarantine rate and any detected issue triggers the individual warning counters.
 
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
@@ -116,7 +107,9 @@ flowchart LR
 
 ## 7. Orchestration & Reporting Layer Design
 
-<!-- TODO: Summarize your Airflow DAG schedule, task dependencies, retry/timeout policies, Gold mart refresh pattern, and how DuckDB reads Delta tables in Streamlit. -->
+Airflow runs daily. It checks landing files, starts Bronze by domain, runs the Bronze gate, builds Silver in dependency order, and runs its Silver gate. It allows one active run, two task retries, and a 30-minute task timeout. The Gold and reporting tasks are still placeholders.
+
+<!-- TODO: Document the Gold mart refresh pattern and how DuckDB reads Delta tables in Streamlit once implemented. -->
 
 ---
 

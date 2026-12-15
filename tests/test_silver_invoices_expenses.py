@@ -17,11 +17,19 @@ INGESTED = datetime(2026, 1, 20, 12, 0, 0)
 META = "_batch_date date, _ingested_at timestamp, _source_file string"
 
 
-def _save(spark, lakehouse: Path, table: str, rows: list[tuple], schema: str, partition=True):
+def _save(
+    spark,
+    lakehouse: Path,
+    table: str,
+    rows: list[tuple],
+    schema: str,
+    partition=True,
+    zone="bronze",
+):
     writer = spark.createDataFrame(rows, schema).write.format("delta").mode("overwrite")
     if partition:
         writer = writer.partitionBy("_batch_date")
-    writer.save(join_path(str(lakehouse), "bronze", table))
+    writer.save(join_path(str(lakehouse), zone, table))
 
 
 def _setup_fx_and_projects(spark, lakehouse: Path, pairs=(("USD", 0.92), ("CZK", 0.04))) -> None:
@@ -39,10 +47,11 @@ def _setup_fx_and_projects(spark, lakehouse: Path, pairs=(("USD", 0.92), ("CZK",
     _save(
         spark,
         lakehouse,
-        "projects",
+        "silver_projects",
         [("PRJ_0001", "CLI_0001", "1000.0", "Active", date(2026, 1, 3), INGESTED, "p.csv")],
         "project_id string, client_id string, budget_eur string, status string, " + META,
         partition=False,
+        zone="silver",
     )
     transform_fx_rates(spark, BATCH, str(lakehouse), run_id="fx-run")
 
