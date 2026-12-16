@@ -1,4 +1,4 @@
-"""Run the Bronze or Silver checks for a logical date."""
+"""Run the Bronze, Silver or Gold checks for a logical date."""
 
 import argparse
 from datetime import date
@@ -14,6 +14,7 @@ from dq.checks import (
     result,
 )
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
+from dq.gold_gate import run_gold_checks
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 from spark_jobs.silver._batch import batch, read
 
@@ -92,6 +93,16 @@ DUPLICATE_REASONS = {
 
 
 def run(spark, root, day, layer, run_id):
+    if layer == "gold":
+        results = run_gold_checks(spark, root, day, run_id)
+        write_audit_results(
+            spark,
+            results,
+            join_path(root, "dq", "dq_audit_results"),
+        )
+        enforce_dq_gate(results)
+        return
+
     parsed = date.fromisoformat(day)
     wave_one = date(2026, 1, 9) <= parsed <= date(2026, 1, 16)
     results = []
@@ -175,8 +186,11 @@ def run(spark, root, day, layer, run_id):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layer", choices=("bronze", "silver"), required=True)
-    parser.add_argument("--batch-date", required=True)
+    parser.add_argument(
+        "--layer",
+        choices=("bronze", "silver", "gold"),
+        required=True,
+    )
     parser.add_argument("--run-id", required=True)
     args = parser.parse_args()
     spark = get_spark_session(f"dq-{args.layer}-gate")
