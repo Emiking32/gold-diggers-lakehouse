@@ -1,4 +1,4 @@
-"""Daily Bronze and Silver pipeline with downstream Gold placeholders."""
+"""Daily Medallion pipeline with Bronze, Silver and Gold transformations."""
 
 from __future__ import annotations
 
@@ -101,17 +101,24 @@ with DAG(
     dq_silver_gate = _spark_task("dq_silver_gate", "dq/run_gate.py", f"--layer silver {run_arg}")
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
-        # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
-        gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
-        gold_department_finance_todo = EmptyOperator(task_id="gold_department_finance_todo")
-        gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
-        gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
-        gold_employee_churn_features_todo = EmptyOperator(
-            task_id="gold_employee_churn_features_todo"
-        )
+        for mart in (
+            "project_profitability",
+            "department_finance",
+            "client_engagement",
+            "hr_enps_analytics",
+            "employee_churn_features",
+        ):
+            _spark_task(
+                f"gold_{mart}",
+                f"spark_jobs/gold/build_{mart}.py",
+                run_arg,
+            )
 
-    # TODO: Wire Gold DQ gate validating Gold mart schemas, primary keys & KPI sanity bounds.
-    dq_gold_gate = EmptyOperator(task_id="dq_gold_gate")
+    dq_gold_gate = _spark_task(
+        "dq_gold_gate",
+        "dq/run_gate.py",
+        f"--layer gold {run_arg}",
+    )
 
     # TODO: Implement reporting cache/view refresh or verification check if applicable.
     refresh_reporting_layer = EmptyOperator(task_id="refresh_reporting_layer")
