@@ -252,3 +252,82 @@ def test_historical_backfill_preserves_future_versions(spark, tmp_path: Path) ->
     assert silver.filter("role = 'Lead Engineer'").count() == 1
     assert silver.filter("is_current = true").count() == 1
     _assert_scd_invariants(silver)
+
+
+def test_churn_feature_attributes_preserve_history(spark, tmp_path: Path) -> None:
+    """Preserve historical attributes for point-in-time ML features."""
+
+    lakehouse = tmp_path / "lakehouse"
+
+    employee = _employee(snapshot_date="2026-01-17")
+
+    _write_bronze_batch(
+        spark,
+        lakehouse,
+        date(2026, 1, 17),
+        [employee.copy()],
+    )
+
+    changes = [
+        (18, {"seniority_level": "Senior"}),
+        (19, {"hire_date": "2024-01-15"}),
+        (20, {"last_promotion_date": "2026-01-20"}),
+        (21, {"work_mode": "Remote"}),
+        (22, {"distance_km": "25.0"}),
+        (23, {"manager_id": "EMP_0088"}),
+        (24, {}),
+    ]
+
+    for day, updates in changes:
+        snapshot = date(2026, 1, day)
+
+        employee.update(updates)
+        employee["snapshot_date"] = snapshot.isoformat()
+
+        _write_bronze_batch(
+            spark,
+            lakehouse,
+            snapshot,
+            [employee.copy()],
+        )
+
+    run(
+        spark,
+        "2026-01-24",
+        str(lakehouse),
+        "churn-feature-history",
+    )
+
+    silver = _read_silver(spark, lakehouse)
+
+    # Six individual changes create six new versions.
+    # The unchanged final snapshot creates no new version.
+    assert silver.count() == 7
+
+    historical = silver.filter(
+        "valid_from <= DATE '2026-01-17' AND (valid_to IS NULL OR valid_to > DATE '2026-01-17')"
+    ).collect()
+
+    assert len(historical) == 1
+
+    original = historical[0]
+
+    assert original["seniority_level"] == "Mid"
+    assert original["hire_date"] == date(2025, 1, 15)
+    assert original["last_promotion_date"] == date(2025, 6, 1)
+    assert original["work_mode"] == "Hybrid"
+    assert original["distance_km"] == 10.0
+    assert original["manager_id"] == "EMP_0099"
+
+    current = silver.filter("is_current = true").first()
+
+    assert current["seniority_level"] == "Senior"
+    assert current["hire_date"] == date(2024, 1, 15)
+    assert current["last_promotion_date"] == date(2026, 1, 20)
+    assert current["work_mode"] == "Remote"
+    assert current["distance_km"] == 25.0
+    assert current["manager_id"] == "EMP_0088"
+
+    assert current["valid_from"] == date(2026, 1, 23)
+
+    _assert_scd_invariants(silver)

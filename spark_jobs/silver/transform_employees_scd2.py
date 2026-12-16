@@ -26,7 +26,13 @@ from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_sessio
 TRACKED_ATTRIBUTES = (
     "department",
     "role",
+    "seniority_level",
     "hourly_rate_eur",
+    "hire_date",
+    "last_promotion_date",
+    "work_mode",
+    "distance_km",
+    "manager_id",
     "is_active",
     "termination_date",
     "churn_type",
