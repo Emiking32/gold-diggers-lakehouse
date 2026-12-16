@@ -129,8 +129,11 @@ def write_audit_results(
 
     if DeltaTable.isDeltaTable(spark, audit_table_path):
         match = (
-            "target.batch_date = source.batch_date AND target.layer = source.layer "
-            "AND target.table_name = source.table_name AND target.check_name = source.check_name"
+            "target.run_id = source.run_id "
+            "AND target.batch_date = source.batch_date "
+            "AND target.layer = source.layer "
+            "AND target.table_name = source.table_name "
+            "AND target.check_name = source.check_name"
         )
         (
             DeltaTable.forPath(spark, audit_table_path)
