@@ -16,9 +16,9 @@ from reporting.db import (
     read_delta_table,
     table_exists,
 )
+from reporting.finance import render_finance_tab
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
-    ("Reference Silver", "silver/silver_clients", "Reference starter table"),
     ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
     ("Gold", "gold/gold_project_profitability", "Project revenue, labor cost & margin"),
     ("Gold", "gold/gold_department_finance", "Department expenses & utilization"),
@@ -94,16 +94,7 @@ def main() -> None:
         render_overview_tab()
 
     with tab_finance:
-        st.subheader("Finance & Project Profitability (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_project_profitability` "
-            "and `gold/gold_department_finance`.\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Net revenue vs. credit notes (EUR)\n"
-            "- Point-in-time labor cost (EUR)\n"
-            "- Top/bottom gross margin projects & budget utilization\n"
-            "- Departmental expense breakdown"
-        )
+        render_finance_tab()
 
     with tab_hr:
         st.subheader("HR, Attrition & eNPS Pulse (TODO)")
