@@ -34,6 +34,7 @@ GOLD_KEYS = {
         "survey_wave",
     ),
     "gold_employee_churn_features": ("emp_id",),
+    "gold_hr_survey_comments": ("comment_id",),
 }
 
 QUESTIONS = [f"q{i:02d}" for i in range(2, 11)]
@@ -110,6 +111,15 @@ GOLD_TYPES = {
         "snapshot_date": "date",
         "label_as_of_date": "date",
     },
+    "gold_hr_survey_comments": {
+        "comment_id": "string",
+        "survey_wave": "int",
+        "department": "string",
+        "seniority_level": "string",
+        "work_mode": "string",
+        "question_id": "string",
+        "comment_text": "string",
+    },
 }
 
 # Additional business validation rules.
@@ -159,6 +169,18 @@ BUSINESS_RULES = {
         "valid_snapshot_date": ("snapshot_date IS NULL OR snapshot_date != DATE '2026-01-17'"),
         "valid_label_date": ("label_as_of_date IS NULL OR label_as_of_date < snapshot_date"),
         **{f"valid_{q}": f"{q} NOT BETWEEN 1 AND 5" for q in QUESTIONS},
+    },
+    "gold_hr_survey_comments": {
+        "non_empty_comment": ("comment_text IS NULL OR LENGTH(TRIM(comment_text)) = 0"),
+        "valid_survey_wave": ("survey_wave IS NULL OR survey_wave <= 0"),
+        "valid_question_id": (
+            "question_id IS NULL OR "
+            "NOT (question_id RLIKE '^Q(0[1-9]|10)$' "
+            "OR question_id = 'OVERALL')"
+        ),
+        "valid_employee_dimensions": (
+            "department IS NULL OR seniority_level IS NULL OR work_mode IS NULL"
+        ),
     },
 }
 
@@ -210,9 +232,14 @@ def run_gold_checks(spark, root, day, run_id):
         # 3. Check that the table contains data when expected.
         total = data.count()
 
-        empty_allowed = (table == "gold_hr_enps_analytics" and parsed < date(2026, 1, 9)) or (
-            table == "gold_employee_churn_features" and parsed < date(2026, 1, 17)
-        )
+        empty_allowed = (
+            table
+            in (
+                "gold_hr_enps_analytics",
+                "gold_hr_survey_comments",
+            )
+            and parsed < date(2026, 1, 9)
+        ) or (table == "gold_employee_churn_features" and parsed < date(2026, 1, 17))
 
         results.append(
             result(

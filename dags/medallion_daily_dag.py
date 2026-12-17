@@ -107,6 +107,7 @@ with DAG(
             "client_engagement",
             "hr_enps_analytics",
             "employee_churn_features",
+            "hr_survey_comments",
         ):
             _spark_task(
                 f"gold_{mart}",
