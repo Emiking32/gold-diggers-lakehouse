@@ -55,6 +55,10 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
+    # Each spark-submit starts a ~1 GB driver JVM inside the Airflow container. With 4+
+    # in parallel the local Docker VM (~8 GB) runs out of memory and the scheduler
+    # restarts, killing the backfill. Two parallel Spark tasks keep it stable.
+    max_active_tasks=2,
     tags=["lakehouse", "medallion", "spark"],
 ) as dag:
     sense_landing_files = BashOperator(
