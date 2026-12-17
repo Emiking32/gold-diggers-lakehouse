@@ -10,6 +10,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from reporting.crm import render_crm_tab
 from reporting.db import (
     get_lakehouse_root,
     get_table_row_count,
@@ -101,14 +102,7 @@ def main() -> None:
         render_hr_tab()
 
     with tab_crm:
-        st.subheader("CRM Client Engagement (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_client_engagement`.\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Event volume by client tier and `event_type`\n"
-            "- `VIP_CORP_001` traffic share\n"
-            "- Average API latency & critical support ticket trends"
-        )
+        render_crm_tab()
 
     with tab_dq:
         st.subheader("Pipeline & Data Quality Health (TODO)")
