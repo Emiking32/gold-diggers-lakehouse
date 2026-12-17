@@ -1,9 +1,4 @@
-"""Streamlit Reporting Skeleton for the CorpTech Enterprise Lakehouse.
-
-Students must build out the 4 required business & DQ views in this module
-(or split into sub-modules) reading strictly from Gold tables and
-`dq_audit_results` via `reporting.db`.
-"""
+"""Reporting application for the CorpTech Enterprise Lakehouse."""
 
 from __future__ import annotations
 
@@ -14,48 +9,124 @@ from reporting.crm import render_crm_tab
 from reporting.db import (
     get_lakehouse_root,
     get_table_row_count,
-    read_delta_table,
     table_exists,
 )
+from reporting.dq_health import render_dq_health_tab
 from reporting.finance import render_finance_tab
 from reporting.hr import render_hr_tab
 
-EXPECTED_TABLES: list[tuple[str, str, str]] = [
-    ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
-    ("Gold", "gold/gold_project_profitability", "Project revenue, labor cost & margin"),
-    ("Gold", "gold/gold_department_finance", "Department expenses & utilization"),
-    ("Gold", "gold/gold_client_engagement", "CRM events, API latency & ARR delta"),
-    ("Gold", "gold/gold_hr_enps_analytics", "eNPS, Q02-Q10 drivers & attrition"),
-    ("Gold", "gold/gold_employee_churn_features", "Point-in-time ML churn features"),
+EXPECTED_TABLES = [
+    (
+        "Gold",
+        "gold/gold_project_profitability",
+        "Project profitability, revenue, labor costs and margins",
+    ),
+    (
+        "Gold",
+        "gold/gold_department_finance",
+        "Departmental expenses, headcount and utilization",
+    ),
+    (
+        "Gold",
+        "gold/gold_client_engagement",
+        "Client activity, API performance and support tickets",
+    ),
+    (
+        "Gold",
+        "gold/gold_hr_enps_analytics",
+        "Employee satisfaction, eNPS and attrition",
+    ),
+    (
+        "Gold",
+        "gold/gold_employee_churn_features",
+        "Point-in-time employee churn features",
+    ),
+    (
+        "Gold",
+        "gold/gold_hr_survey_comments",
+        "Written employee survey feedback",
+    ),
+    (
+        "DQ Audit",
+        "dq/dq_audit_results",
+        "Data quality checks and run history",
+    ),
 ]
 
 
 def render_overview_tab() -> None:
-    """Render the Lakehouse status overview home page."""
-    st.subheader("Lakehouse Table Availability")
-    st.caption(f"Reading Delta Lake tables from `{get_lakehouse_root().resolve()}`")
+    """Display the reporting overview and table availability."""
 
-    rows: list[dict[str, object]] = []
-    for layer, rel_path, description in EXPECTED_TABLES:
-        exists = table_exists(rel_path)
-        row_count = get_table_row_count(rel_path) if exists else None
+    st.subheader("Lakehouse Overview")
+
+    rows = []
+
+    for layer, relative_path, description in EXPECTED_TABLES:
+        exists = table_exists(relative_path)
+        row_count = get_table_row_count(relative_path) if exists else None
+
         rows.append(
             {
                 "Layer": layer,
-                "Table Path": rel_path,
-                "Status": "Ready" if exists else "Not built yet",
-                "Row Count": row_count if row_count is not None else 0,
+                "Table": relative_path.split("/")[-1],
+                "Status": "Ready" if exists else "Missing",
+                "Row count": row_count,
                 "Purpose": description,
             }
         )
 
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    overview = pd.DataFrame(rows)
 
-    st.info(
-        "Next steps: Run the reference `clients` pipeline (`ingest_clients.py` -> "
-        "`transform_clients.py`) to verify `silver/silver_clients` and "
-        "`dq/dq_audit_results` appear as **Ready** above, then implement the "
-        "remaining Bronze, Silver, Gold, and Reporting views."
+    ready_count = int((overview["Status"] == "Ready").sum())
+    gold_count = int(((overview["Layer"] == "Gold") & (overview["Status"] == "Ready")).sum())
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Reporting dashboards", 4)
+    col2.metric("Gold tables available", f"{gold_count}/6")
+    col3.metric("Tables available", f"{ready_count}/7")
+    col4.metric("Missing tables", len(EXPECTED_TABLES) - ready_count)
+
+    st.divider()
+
+    st.subheader("Reporting dashboards")
+
+    left, right = st.columns(2)
+
+    with left:
+        st.markdown("**Finance & Project Profitability**")
+        st.write(
+            "Revenue, credit notes, labor costs, project margins, "
+            "budget utilization and departmental expenses."
+        )
+
+        st.markdown("**HR, Attrition & eNPS**")
+        st.write("Employee satisfaction, survey results, attrition and written employee feedback.")
+
+    with right:
+        st.markdown("**CRM Client Engagement**")
+        st.write(
+            "Client activity, event distribution, API performance, "
+            "support tickets and pipeline ARR changes."
+        )
+
+        st.markdown("**Pipeline & Data Quality Health**")
+        st.write("Daily ingestion, quarantined records, quality checks and DQ run history.")
+
+    st.divider()
+
+    st.subheader("Lakehouse Table Availability")
+
+    st.dataframe(
+        overview,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Row count": st.column_config.NumberColumn(
+                "Row count",
+                format="%d",
+            ),
+        },
     )
 
 
@@ -67,20 +138,32 @@ def main() -> None:
     )
 
     st.title("CorpTech Consulting — Enterprise Lakehouse")
-    st.markdown(
-        "Starter Reporting Layer powered by **Streamlit + DuckDB (`delta_scan`)**. "
-        "Build out the 4 required views below using your Gold & DQ Delta tables."
-    )
+
+    st.caption("Enterprise analytics and data quality monitoring")
 
     with st.sidebar:
         st.header("Lakehouse Status")
-        st.code(str(get_lakehouse_root()), language="text")
-        if st.button("Refresh Status"):
+
+        if st.button("Refresh data"):
             st.rerun()
+
         st.divider()
-        for _, rel_path, _ in EXPECTED_TABLES:
-            icon = "Ready" if table_exists(rel_path) else "Missing"
-            st.text(f"[{icon}] {rel_path}")
+
+        for _, relative_path, _ in EXPECTED_TABLES:
+            exists = table_exists(relative_path)
+            table_name = relative_path.split("/")[-1]
+
+            if exists:
+                st.markdown(f":green[●] {table_name}")
+            else:
+                st.markdown(f":red[●] {table_name}")
+
+        st.divider()
+
+        with st.expander("Data source"):
+            st.code(str(get_lakehouse_root()), language="text")
+
+        st.caption("Powered by Streamlit, DuckDB and Delta Lake")
 
     tab_home, tab_finance, tab_hr, tab_crm, tab_dq = st.tabs(
         [
@@ -105,18 +188,7 @@ def main() -> None:
         render_crm_tab()
 
     with tab_dq:
-        st.subheader("Pipeline & Data Quality Health (TODO)")
-        st.warning(
-            "TODO: Build interactive DQ health charts, daily ingested vs. quarantined "
-            "metrics, and rule/table failure breakdowns from `dq/dq_audit_results` "
-            "and `silver_quarantine/*`."
-        )
-        audit_df = read_delta_table("dq/dq_audit_results", limit=200)
-        if audit_df is not None:
-            st.caption("Preview of `dq/dq_audit_results` (DuckDB `delta_scan` connectivity check):")
-            st.dataframe(audit_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No `dq/dq_audit_results` table found yet.")
+        render_dq_health_tab()
 
 
 if __name__ == "__main__":

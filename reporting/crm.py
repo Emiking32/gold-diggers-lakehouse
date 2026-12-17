@@ -1,4 +1,4 @@
-"""CRM client engagement dashboard."""
+"""Interactive CRM client engagement dashboard."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ EVENT_LABELS = {
 }
 
 
-def format_eur(value: float) -> str:
+def format_eur(value):
     """Format large monetary values for KPI cards."""
     if abs(value) >= 1_000_000:
         return f"€{value / 1_000_000:,.2f}M"
@@ -33,482 +33,539 @@ def format_eur(value: float) -> str:
     return f"€{value:,.2f}"
 
 
-def weighted_latency(data: pd.DataFrame) -> float | None:
-    """Calculate API latency weighted by valid latency observations."""
-    count = data["api_latency_count"].sum()
+def weighted_latency(data):
+    """Calculate average latency weighted by valid API observations."""
+    valid = data[data["avg_api_latency_ms"].notna() & (data["api_latency_count"] > 0)]
+
+    count = valid["api_latency_count"].sum()
 
     if count == 0:
         return None
 
-    weighted_sum = (data["avg_api_latency_ms"].fillna(0) * data["api_latency_count"]).sum()
-
-    return float(weighted_sum / count)
+    return (valid["avg_api_latency_ms"] * valid["api_latency_count"]).sum() / count
 
 
-def render_crm_tab() -> None:
+def aggregate_metrics(data, group_columns):
+    """Aggregate CRM measures without averaging averages."""
+
+    prepared = data.copy()
+
+    prepared["latency_sum"] = prepared["avg_api_latency_ms"] * prepared["api_latency_count"]
+
+    grouped = prepared.groupby(group_columns, as_index=False).agg(
+        event_count=("event_count", "sum"),
+        latency_sum=("latency_sum", "sum"),
+        api_latency_count=("api_latency_count", "sum"),
+        critical_ticket_count=("critical_ticket_count", "sum"),
+        pipeline_arr_delta_eur=("pipeline_arr_delta_eur", "sum"),
+    )
+
+    grouped["avg_api_latency_ms"] = grouped["latency_sum"].div(
+        grouped["api_latency_count"].replace(0, float("nan"))
+    )
+
+    return grouped.drop(columns=["latency_sum"])
+
+
+def render_crm_tab():
     """Render the CRM engagement reporting view."""
+
     st.header("CRM Client Engagement")
 
     data = read_delta_table("gold/gold_client_engagement")
 
     if data is None or data.empty:
-        st.info("CRM engagement data is not available yet.")
+        st.info("No Gold CRM engagement data is available yet.")
         return
 
     data = data.copy()
-    data["event_date"] = pd.to_datetime(data["event_date"])
-    data["Event type"] = data["event_type"].map(EVENT_LABELS).fillna(data["event_type"])
 
-    st.caption(
-        "Analyze client activity, API performance, support tickets "
-        "and commercial engagement across available processed data."
-    )
+    data["event_date"] = pd.to_datetime(data["event_date"]).dt.date
 
-    # ---------------------------------------------------------
+    # --------------------------------------------------
     # Filters
-    # ---------------------------------------------------------
+    # --------------------------------------------------
 
-    min_date = data["event_date"].min().date()
-    max_date = data["event_date"].max().date()
+    min_date = data["event_date"].min()
+    max_date = data["event_date"].max()
 
-    date_range = st.date_input(
-        "Reporting period",
-        value=(min_date, max_date),
-        min_value=min_date,
-        max_value=max_date,
-        key="crm_dates",
-    )
+    tiers = sorted(data["client_tier"].dropna().unique())
+    event_types = sorted(data["event_type"].dropna().unique())
+    clients = sorted(data["client_id"].dropna().unique())
 
-    if len(date_range) != 2:
+    c1, c2 = st.columns(2)
+
+    with c1:
+        selected_dates = st.date_input(
+            "Reporting period",
+            value=(min_date, max_date),
+            min_value=min_date,
+            max_value=max_date,
+            key="crm_dates",
+        )
+
+    with c2:
+        selected_tiers = st.multiselect(
+            "Client tiers",
+            options=tiers,
+            placeholder="All client tiers",
+            key="crm_tiers",
+        )
+
+    c3, c4 = st.columns(2)
+
+    with c3:
+        selected_clients = st.multiselect(
+            "Select clients",
+            options=clients,
+            placeholder="All clients",
+            key="crm_clients",
+        )
+
+    with c4:
+        selected_events = st.multiselect(
+            "Event types",
+            options=event_types,
+            placeholder="All event types",
+            format_func=lambda value: EVENT_LABELS.get(value, value),
+            key="crm_events",
+        )
+
+    if not isinstance(selected_dates, (tuple, list)):
+        selected_dates = (selected_dates, selected_dates)
+
+    if len(selected_dates) != 2:
         st.info("Select the start and end dates.")
         return
 
-    start_date, end_date = date_range
+    start_date, end_date = selected_dates
 
-    period = data[
-        data["event_date"].between(
-            pd.Timestamp(start_date),
-            pd.Timestamp(end_date),
-        )
-    ].copy()
+    period_data = data[(data["event_date"] >= start_date) & (data["event_date"] <= end_date)].copy()
 
-    col1, col2, col3 = st.columns(3)
+    filtered = period_data.copy()
 
-    tiers = col1.multiselect(
-        "Client tiers",
-        options=sorted(period["client_tier"].unique()),
-        placeholder="All client tiers",
-        key="crm_tiers",
-    )
+    if selected_tiers:
+        filtered = filtered[filtered["client_tier"].isin(selected_tiers)]
 
-    clients = col2.multiselect(
-        "Select clients",
-        options=sorted(period["client_id"].unique()),
-        placeholder="All clients",
-        key="crm_clients",
-    )
+    if selected_clients:
+        filtered = filtered[filtered["client_id"].isin(selected_clients)]
 
-    event_types = col3.multiselect(
-        "Event types",
-        options=sorted(period["Event type"].unique()),
-        placeholder="All event types",
-        key="crm_event_types",
-    )
-
-    filtered = period.copy()
-
-    if tiers:
-        filtered = filtered[filtered["client_tier"].isin(tiers)]
-
-    if clients:
-        filtered = filtered[filtered["client_id"].isin(clients)]
-
-    if event_types:
-        filtered = filtered[filtered["Event type"].isin(event_types)]
+    if selected_events:
+        filtered = filtered[filtered["event_type"].isin(selected_events)]
 
     if filtered.empty:
-        st.warning("No CRM events match the selected filters.")
-        return
+        st.info("No CRM events match the selected filters.")
 
-    # ---------------------------------------------------------
+    # --------------------------------------------------
     # Main KPIs
-    # ---------------------------------------------------------
+    # --------------------------------------------------
 
     total_events = filtered["event_count"].sum()
+
     active_clients = filtered["client_id"].nunique()
+
+    avg_latency = weighted_latency(filtered)
+
     critical_tickets = filtered["critical_ticket_count"].sum()
+
     arr_delta = filtered["pipeline_arr_delta_eur"].sum()
-    latency = weighted_latency(filtered)
 
-    cols = st.columns(5)
+    k1, k2, k3, k4, k5 = st.columns(5)
 
-    cols[0].metric(
+    k1.metric(
         "Total events",
         f"{total_events:,.0f}",
     )
-    cols[1].metric(
+
+    k2.metric(
         "Active clients",
         f"{active_clients:,}",
     )
-    cols[2].metric(
+
+    k3.metric(
         "Average API latency",
-        f"{latency:,.1f} ms" if latency is not None else "N/A",
+        f"{avg_latency:,.1f} ms" if avg_latency is not None else "N/A",
     )
-    cols[3].metric(
+
+    k4.metric(
         "Critical tickets",
         f"{critical_tickets:,.0f}",
     )
-    cols[4].metric(
+
+    k5.metric(
         "Pipeline ARR delta",
         format_eur(arr_delta),
-        help=f"Exact amount: €{arr_delta:,.2f}",
+        help=f"€{arr_delta:,.2f}",
     )
 
     st.divider()
 
-    # ---------------------------------------------------------
-    # Event volume
-    # ---------------------------------------------------------
+    # --------------------------------------------------
+    # Client event distribution
+    # --------------------------------------------------
 
     st.subheader("Client event distribution")
 
-    left, right = st.columns(2)
-
-    tier_volume = (
+    tier_data = (
         filtered.groupby("client_tier", as_index=False)["event_count"]
         .sum()
         .sort_values("event_count", ascending=False)
     )
 
-    tier_fig = px.bar(
-        tier_volume,
-        x="client_tier",
-        y="event_count",
-        color="client_tier",
-        text_auto=".3s",
-        labels={
-            "client_tier": "Client tier",
-            "event_count": "Events",
-        },
+    event_data = (
+        filtered.groupby("event_type", as_index=False)["event_count"]
+        .sum()
+        .sort_values("event_count", ascending=True)
     )
-    tier_fig.update_layout(
-        showlegend=False,
-        height=350,
+
+    event_data["event_label"] = (
+        event_data["event_type"].map(EVENT_LABELS).fillna(event_data["event_type"])
     )
+
+    left, right = st.columns(2)
 
     with left:
         st.markdown("**Event volume by client tier**")
-        st.plotly_chart(
-            tier_fig,
-            use_container_width=True,
+
+        fig = px.bar(
+            tier_data,
+            x="client_tier",
+            y="event_count",
+            color="client_tier",
+            text="event_count",
+            labels={
+                "client_tier": "Client tier",
+                "event_count": "Events",
+            },
+            color_discrete_map={
+                "Enterprise": "#0068C9",
+                "Standard": "#83C9FF",
+                "Silver": "#FF2B2B",
+                "Gold": "#FFABAB",
+            },
         )
 
-    type_volume = (
-        filtered.groupby("Event type", as_index=False)["event_count"]
-        .sum()
-        .sort_values("event_count", ascending=False)
-    )
+        fig.update_layout(
+            showlegend=False,
+            height=350,
+        )
 
-    type_fig = px.bar(
-        type_volume,
-        x="event_count",
-        y="Event type",
-        orientation="h",
-        text_auto=".3s",
-        color_discrete_sequence=[BLUE],
-        labels={"event_count": "Events"},
-    )
-    type_fig.update_layout(height=350)
-    type_fig.update_yaxes(autorange="reversed")
+        fig.update_traces(
+            texttemplate="%{text:,.0f}",
+            textposition="auto",
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            key="crm_tier_chart",
+        )
 
     with right:
         st.markdown("**Event volume by event type**")
-        st.plotly_chart(
-            type_fig,
-            use_container_width=True,
+
+        fig = px.bar(
+            event_data,
+            x="event_count",
+            y="event_label",
+            orientation="h",
+            text="event_count",
+            labels={
+                "event_count": "Events",
+                "event_label": "Event type",
+            },
+            color_discrete_sequence=[BLUE],
         )
 
-    daily_events = (
+        fig.update_layout(height=350)
+
+        fig.update_traces(
+            texttemplate="%{text:,.0f}",
+            textposition="auto",
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            key="crm_event_chart",
+        )
+
+    # --------------------------------------------------
+    # Daily CRM activity
+    # --------------------------------------------------
+
+    st.subheader("Daily CRM activity")
+
+    daily_activity = (
         filtered.groupby(
-            ["event_date", "Event type"],
+            ["event_date", "event_type"],
             as_index=False,
         )["event_count"]
         .sum()
         .sort_values("event_date")
     )
 
-    st.subheader("Daily CRM activity")
+    daily_activity["event_label"] = (
+        daily_activity["event_type"].map(EVENT_LABELS).fillna(daily_activity["event_type"])
+    )
 
-    daily_fig = px.line(
-        daily_events,
+    fig = px.bar(
+        daily_activity,
         x="event_date",
         y="event_count",
-        color="Event type",
-        markers=True,
+        color="event_label",
+        barmode="stack",
         labels={
             "event_date": "Date",
             "event_count": "Events",
+            "event_label": "Event type",
         },
     )
-    daily_fig.update_xaxes(tickformat="%d %b %Y")
+
+    fig.update_xaxes(
+        type="category",
+        tickformat="%d %b %Y",
+    )
+
+    fig.update_layout(height=350)
 
     st.plotly_chart(
-        daily_fig,
+        fig,
         use_container_width=True,
+        key="crm_daily_activity",
     )
 
     st.divider()
 
-    # ---------------------------------------------------------
-    # VIP client traffic share
-    # ---------------------------------------------------------
+    # --------------------------------------------------
+    # VIP client event share
+    # --------------------------------------------------
 
-    st.subheader("VIP client traffic share")
+    st.subheader("Share of CRM events generated by VIP_CORP_001")
 
-    st.caption(
-        "VIP traffic share reflects all clients in the selected "
-        "reporting period, independently of other CRM filters."
-    )
+    period_events = period_data["event_count"].sum()
 
-    period_events = period["event_count"].sum()
-
-    vip_events = period.loc[
-        period["client_id"] == VIP_CLIENT,
+    vip_events = period_data.loc[
+        period_data["client_id"] == VIP_CLIENT,
         "event_count",
     ].sum()
 
     other_events = period_events - vip_events
 
-    vip_share = 100 * vip_events / period_events if period_events else 0
+    vip_share = 100 * vip_events / period_events if period_events > 0 else None
 
-    vip_col1, vip_col2, vip_col3 = st.columns(3)
+    v1, v2, v3 = st.columns(3)
 
-    vip_col1.metric(
-        "VIP traffic share",
-        f"{vip_share:.2f}%",
+    v1.metric(
+        "Share of all CRM events",
+        f"{vip_share:.2f}%" if vip_share is not None else "N/A",
+        help="Calculated across all clients in the selected reporting period.",
     )
-    vip_col2.metric(
-        "VIP events",
+
+    v2.metric(
+        "Events from VIP_CORP_001",
         f"{vip_events:,.0f}",
     )
-    vip_col3.metric(
-        "Other client events",
+
+    v3.metric(
+        "Events from all other clients",
         f"{other_events:,.0f}",
     )
 
-    vip_data = pd.DataFrame(
-        {
-            "Client": [VIP_CLIENT, "Other clients"],
-            "Events": [vip_events, other_events],
-        }
-    )
+    if period_events > 0:
+        vip_distribution = pd.DataFrame(
+            {
+                "Client group": [
+                    "VIP_CORP_001",
+                    "All other clients",
+                ],
+                "Events": [
+                    vip_events,
+                    other_events,
+                ],
+            }
+        )
 
-    vip_fig = px.pie(
-        vip_data,
-        names="Client",
-        values="Events",
-        hole=0.55,
-        color="Client",
-        color_discrete_map={
-            VIP_CLIENT: ORANGE,
-            "Other clients": BLUE,
-        },
-    )
-    vip_fig.update_traces(
-        textinfo="percent+label",
-    )
-    vip_fig.update_layout(height=350)
+        fig = px.pie(
+            vip_distribution,
+            names="Client group",
+            values="Events",
+            hole=0.55,
+            color="Client group",
+            color_discrete_map={
+                "VIP_CORP_001": ORANGE,
+                "All other clients": BLUE,
+            },
+        )
 
-    st.plotly_chart(
-        vip_fig,
-        use_container_width=True,
-    )
+        fig.update_traces(
+            textposition="inside",
+            textinfo="percent",
+            hovertemplate=("%{label}<br>Events: %{value:,.0f}<br>Share: %{percent}<extra></extra>"),
+        )
+
+        fig.update_layout(
+            height=350,
+            legend_title_text="",
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            key="crm_vip_share",
+        )
 
     st.divider()
 
-    # ---------------------------------------------------------
-    # API latency and critical tickets
-    # ---------------------------------------------------------
+    # --------------------------------------------------
+    # API latency and critical support tickets
+    # --------------------------------------------------
 
     st.subheader("API performance and support tickets")
 
-    performance = filtered.assign(
-        weighted_latency_sum=(
-            filtered["avg_api_latency_ms"].fillna(0) * filtered["api_latency_count"]
-        )
-    )
-
-    daily_performance = (
-        performance.groupby("event_date", as_index=False)
-        .agg(
-            latency_sum=("weighted_latency_sum", "sum"),
-            latency_count=("api_latency_count", "sum"),
-            critical_tickets=("critical_ticket_count", "sum"),
-        )
-        .sort_values("event_date")
-    )
-
-    daily_performance["average_latency"] = daily_performance["latency_sum"] / daily_performance[
-        "latency_count"
-    ].replace(0, float("nan"))
+    daily = aggregate_metrics(
+        filtered,
+        ["event_date"],
+    ).sort_values("event_date")
 
     left, right = st.columns(2)
 
     with left:
         st.markdown("**Average API latency trend**")
 
-        latency_data = daily_performance.dropna(subset=["average_latency"])
+        fig = px.line(
+            daily,
+            x="event_date",
+            y="avg_api_latency_ms",
+            markers=True,
+            labels={
+                "event_date": "Date",
+                "avg_api_latency_ms": "Average latency (ms)",
+            },
+            color_discrete_sequence=[BLUE],
+        )
 
-        if latency_data.empty:
-            st.info("No API latency observations for this selection.")
-        else:
-            latency_fig = px.line(
-                latency_data,
-                x="event_date",
-                y="average_latency",
-                markers=True,
-                color_discrete_sequence=[BLUE],
-                labels={
-                    "event_date": "Date",
-                    "average_latency": "Average latency (ms)",
-                },
-            )
-            latency_fig.update_xaxes(tickformat="%d %b %Y")
-            latency_fig.update_yaxes(rangemode="tozero")
-            latency_fig.update_layout(height=350)
+        fig.update_xaxes(type="category")
 
-            st.plotly_chart(
-                latency_fig,
-                use_container_width=True,
-            )
+        fig.update_yaxes(rangemode="tozero")
+
+        fig.update_layout(height=350)
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            key="crm_latency_trend",
+        )
 
     with right:
         st.markdown("**Critical support ticket trend**")
 
-        ticket_fig = px.line(
-            daily_performance,
+        fig = px.line(
+            daily,
             x="event_date",
-            y="critical_tickets",
+            y="critical_ticket_count",
             markers=True,
-            color_discrete_sequence=[RED],
             labels={
                 "event_date": "Date",
-                "critical_tickets": "Critical tickets",
+                "critical_ticket_count": "Critical tickets",
             },
+            color_discrete_sequence=[RED],
         )
-        ticket_fig.update_xaxes(tickformat="%d %b %Y")
-        ticket_fig.update_yaxes(rangemode="tozero")
-        ticket_fig.update_layout(height=350)
+
+        fig.update_xaxes(type="category")
+
+        fig.update_yaxes(
+            rangemode="tozero",
+            tickformat="d",
+        )
+
+        fig.update_layout(height=350)
 
         st.plotly_chart(
-            ticket_fig,
+            fig,
             use_container_width=True,
+            key="crm_critical_trend",
         )
 
     st.divider()
 
-    # ---------------------------------------------------------
-    # Commercial engagement
-    # ---------------------------------------------------------
+    # --------------------------------------------------
+    # Pipeline ARR
+    # --------------------------------------------------
 
     st.subheader("Pipeline ARR changes")
 
-    arr_by_date = (
-        filtered.groupby("event_date", as_index=False)["pipeline_arr_delta_eur"]
-        .sum()
-        .sort_values("event_date")
-    )
-
-    arr_by_date["Result"] = arr_by_date["pipeline_arr_delta_eur"].apply(
-        lambda value: "Increase" if value >= 0 else "Decrease"
-    )
-
-    arr_fig = px.bar(
-        arr_by_date,
+    fig = px.bar(
+        daily,
         x="event_date",
         y="pipeline_arr_delta_eur",
-        color="Result",
-        color_discrete_map={
-            "Increase": GREEN,
-            "Decrease": RED,
-        },
         labels={
             "event_date": "Date",
-            "pipeline_arr_delta_eur": "ARR change (€)",
+            "pipeline_arr_delta_eur": "Pipeline ARR delta (EUR)",
         },
+        color_discrete_sequence=[GREEN],
     )
-    arr_fig.update_xaxes(tickformat="%d %b %Y")
+
+    fig.update_xaxes(type="category")
+
+    fig.update_layout(height=350)
 
     st.plotly_chart(
-        arr_fig,
+        fig,
         use_container_width=True,
+        key="crm_arr_trend",
     )
 
     st.divider()
 
-    # ---------------------------------------------------------
-    # Client details and CSV export
-    # ---------------------------------------------------------
+    # --------------------------------------------------
+    # Client engagement details
+    # --------------------------------------------------
 
     st.subheader("Client engagement details")
 
-    summary = (
-        performance.groupby(
-            ["client_id", "client_tier"],
-            as_index=False,
-        )
-        .agg(
-            total_events=("event_count", "sum"),
-            latency_sum=("weighted_latency_sum", "sum"),
-            latency_count=("api_latency_count", "sum"),
-            critical_tickets=("critical_ticket_count", "sum"),
-            arr_delta=("pipeline_arr_delta_eur", "sum"),
-        )
-        .sort_values("total_events", ascending=False)
+    client_summary = aggregate_metrics(
+        filtered,
+        ["client_id", "client_tier"],
+    ).sort_values(
+        "event_count",
+        ascending=False,
     )
 
-    summary["average_latency"] = summary["latency_sum"] / summary["latency_count"].replace(
-        0, float("nan")
-    )
-
-    display = summary[
+    display_table = client_summary[
         [
             "client_id",
             "client_tier",
-            "total_events",
-            "average_latency",
-            "critical_tickets",
-            "arr_delta",
+            "event_count",
+            "avg_api_latency_ms",
+            "critical_ticket_count",
+            "pipeline_arr_delta_eur",
         ]
-    ].rename(
+    ].copy()
+
+    display_table = display_table.rename(
         columns={
             "client_id": "Client",
             "client_tier": "Client tier",
-            "total_events": "Total events",
-            "average_latency": "Average API latency (ms)",
-            "critical_tickets": "Critical tickets",
-            "arr_delta": "Pipeline ARR delta (€)",
+            "event_count": "Total events",
+            "avg_api_latency_ms": "Average API latency (ms)",
+            "critical_ticket_count": "Critical tickets",
+            "pipeline_arr_delta_eur": "Pipeline ARR delta (€)",
         }
     )
 
+    display_table = display_table.round(2)
+
     st.dataframe(
-        display.round(2),
+        display_table,
         use_container_width=True,
         hide_index=True,
     )
 
     st.download_button(
-        "Download client engagement summary (CSV)",
-        data=display.round(2).to_csv(index=False),
+        label="Download displayed table (CSV)",
+        data=display_table.to_csv(index=False).encode("utf-8-sig"),
         file_name="client_engagement_summary.csv",
         mime="text/csv",
         key="crm_download_summary",
-    )
-
-    st.download_button(
-        "Download daily CRM activity (CSV)",
-        data=filtered.drop(columns=["Event type"]).to_csv(index=False),
-        file_name="daily_crm_activity.csv",
-        mime="text/csv",
-        key="crm_download_daily",
     )

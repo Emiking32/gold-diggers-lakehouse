@@ -90,14 +90,14 @@ def render_finance_tab() -> None:
         selected_months = st.multiselect(
             "Reporting months",
             options=months,
-            default=months,
+            default=[],
+            placeholder="All months",
             format_func=lambda month: pd.Timestamp(month).strftime("%B %Y"),
             key="finance_months",
         )
 
     if not selected_months:
-        st.info("Select at least one reporting month.")
-        return
+        selected_months = months
 
     projects = projects[projects["year_month"].isin(selected_months)].copy()
 
@@ -360,7 +360,7 @@ def render_finance_tab() -> None:
         )
 
         st.download_button(
-            "Download project summary (CSV)",
+            "Download displayed table (CSV)",
             data=summary.to_csv(index=False),
             file_name="project_financial_summary.csv",
             mime="text/csv",
@@ -380,11 +380,13 @@ def render_finance_tab() -> None:
     selected_departments = st.multiselect(
         "Departments",
         options=departments,
-        default=departments,
+        default=[],
+        placeholder="All departments",
         key="finance_departments",
     )
 
-    actual_expenses = actual_expenses[actual_expenses["department"].isin(selected_departments)]
+    if selected_departments:
+        actual_expenses = actual_expenses[actual_expenses["department"].isin(selected_departments)]
 
     breakdown = actual_expenses.groupby(
         ["department", "category"],
@@ -441,7 +443,7 @@ def render_finance_tab() -> None:
         hide_index=True,
     )
     st.download_button(
-        "Download departmental expenses (CSV)",
+        "Download displayed table (CSV)",
         data=breakdown.to_csv(index=False),
         file_name="departmental_expenses.csv",
         mime="text/csv",

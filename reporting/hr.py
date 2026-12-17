@@ -208,7 +208,7 @@ def render_compa_ratio(filters):
     )
 
     st.download_button(
-        "Download compensation ratio analysis (CSV)",
+        "Download displayed table (CSV)",
         data=display_summary.to_csv(index=False),
         file_name="hr_compensation_ratio.csv",
         mime="text/csv",
@@ -290,7 +290,7 @@ def render_comments(wave, filters):
     )
 
     st.download_button(
-        "Download employee comments (CSV)",
+        "Download displayed table (CSV)",
         data=display_comments.to_csv(index=False),
         file_name="hr_employee_comments.csv",
         mime="text/csv",
@@ -513,7 +513,7 @@ def render_hr_tab() -> None:
     )
 
     st.download_button(
-        "Download survey results (CSV)",
+        "Download displayed table (CSV)",
         data=drivers.to_csv(index=False),
         file_name="hr_survey_results.csv",
         mime="text/csv",
