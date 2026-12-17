@@ -191,6 +191,7 @@ if __name__ == "__main__":
         choices=("bronze", "silver", "gold"),
         required=True,
     )
+    parser.add_argument("--batch-date", required=True, help="Logical batch date (YYYY-MM-DD).")
     parser.add_argument("--run-id", required=True)
     args = parser.parse_args()
     spark = get_spark_session(f"dq-{args.layer}-gate")
