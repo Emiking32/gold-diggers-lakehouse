@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 
 from airflow import DAG
 from airflow.operators.bash import BashOperator
-from airflow.operators.empty import EmptyOperator
 from airflow.utils.task_group import TaskGroup
 
 logger = logging.getLogger(__name__)
@@ -49,15 +48,13 @@ def _spark_task(task_id: str, script: str, extra_args: str = "") -> BashOperator
 
 with DAG(
     dag_id="medallion_daily_pipeline",
-    description="Parameterized daily Medallion Lakehouse pipeline (starter scaffold)",
+    description="Parameterized daily Medallion Lakehouse pipeline",
     default_args=DEFAULT_ARGS,
     schedule="@daily",
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
-    # Each spark-submit starts a ~1 GB driver JVM inside the Airflow container. With 4+
-    # in parallel the local Docker VM (~8 GB) runs out of memory and the scheduler
-    # restarts, killing the backfill. Two parallel Spark tasks keep it stable.
+    # Limit concurrent Spark drivers on memory-constrained Docker hosts.
     max_active_tasks=2,
     tags=["lakehouse", "medallion", "spark"],
 ) as dag:
@@ -125,8 +122,10 @@ with DAG(
         f"--layer gold {run_arg}",
     )
 
-    # TODO: Implement reporting cache/view refresh or verification check if applicable.
-    refresh_reporting_layer = EmptyOperator(task_id="refresh_reporting_layer")
+    # Streamlit reads Delta directly; verify publication instead of refreshing a cache.
+    refresh_reporting_layer = _spark_task(
+        "refresh_reporting_layer", "dq/run_gate.py", f"--layer reporting {run_arg}"
+    )
 
     (
         sense_landing_files

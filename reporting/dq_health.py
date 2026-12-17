@@ -701,7 +701,7 @@ def render_dq_health_tab():
     k1.metric(
         "Total checks",
         f"{total:,}",
-        help="Number of recorded checks matching the filters.",
+        help="Latest result per batch, layer, table and check matching the filters.",
     )
 
     k2.metric(
@@ -749,7 +749,23 @@ def render_dq_health_tab():
 
     st.divider()
 
-    render_run_history(period_data)
+    history = read_delta_table("dq/dq_audit_results_history")
+    if history is None:
+        st.caption("Legacy audit root: only available records can be shown as run history.")
+        render_run_history(period_data)
+    else:
+        history = history.copy()
+        history["batch_date"] = pd.to_datetime(history["batch_date"], errors="coerce").dt.date
+        history["checked_at"] = pd.to_datetime(history["checked_at"], errors="coerce", utc=True)
+        history = history.dropna(subset=["batch_date"])
+        history["status"] = history["status"].str.upper()
+        history = history[
+            (history["batch_date"] >= start_date) & (history["batch_date"] <= end_date)
+        ]
+        if history.empty:
+            st.info("No recorded DQ run history in the selected period.")
+        else:
+            render_run_history(history)
 
     st.divider()
 

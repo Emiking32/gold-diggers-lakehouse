@@ -1,4 +1,4 @@
-"""Lightweight Data Quality framework and `dq_audit_results` Delta logger."""
+"""Data Quality checks, latest-result audit and per-run Delta history."""
 
 from __future__ import annotations
 
@@ -101,12 +101,49 @@ def check_not_null(
     )
 
 
+def audit_history_path(audit_table_path: str) -> str:
+    """Return the sibling table that stores the latest check per run."""
+    return audit_table_path.rstrip("/\\") + "_history"
+
+
+def _upsert_audit(
+    spark: SparkSession,
+    audit_df: DataFrame,
+    path: str,
+    *,
+    include_run_id: bool,
+) -> None:
+    keys = ["batch_date", "layer", "table_name", "check_name"]
+    if include_run_id:
+        keys.insert(0, "run_id")
+    match = " AND ".join(f"target.{key} = source.{key}" for key in keys)
+
+    if DeltaTable.isDeltaTable(spark, path):
+        (
+            DeltaTable.forPath(spark, path)
+            .alias("target")
+            .merge(audit_df.alias("source"), match)
+            .whenMatchedUpdateAll(condition="source.checked_at >= target.checked_at")
+            .whenNotMatchedInsertAll()
+            .execute()
+        )
+    else:
+        # Never overwrite an existing non-Delta directory or concurrent first writer.
+        audit_df.write.format("delta").mode("errorifexists").partitionBy("batch_date").save(path)
+
+
 def write_audit_results(
     spark: SparkSession,
     results: Sequence[DQCheckResult],
     audit_table_path: str,
 ) -> DataFrame:
-    """Persist DQCheckResult records idempotently to the `dq_audit_results` Delta table."""
+    """Persist latest checks and separate run history with two idempotent keys.
+
+    The latest table has one row per batch/layer/table/check. History adds run_id
+    to that key. Retries with the same run ID update that run, not append rows.
+    These are separate Delta transactions; failures propagate so the task retries.
+    Start with a clean root or migrate legacy tables before enabling this writer.
+    """
     if not results:
         return spark.createDataFrame([], schema=DQ_AUDIT_SCHEMA)
 
@@ -127,28 +164,9 @@ def write_audit_results(
     ]
     audit_df = spark.createDataFrame(rows, schema=DQ_AUDIT_SCHEMA)
 
-    if DeltaTable.isDeltaTable(spark, audit_table_path):
-        # One row per (batch_date, layer, table_name, check_name): a re-run or retry
-        # (new run_id) updates the existing row instead of adding a duplicate, and
-        # checks written by different jobs for the same table do not overwrite each other.
-        match = (
-            "target.batch_date = source.batch_date "
-            "AND target.layer = source.layer "
-            "AND target.table_name = source.table_name "
-            "AND target.check_name = source.check_name"
-        )
-        (
-            DeltaTable.forPath(spark, audit_table_path)
-            .alias("target")
-            .merge(audit_df.alias("source"), match)
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .execute()
-        )
-    else:
-        audit_df.write.format("delta").mode("overwrite").partitionBy("batch_date").save(
-            audit_table_path
-        )
+    # Persist history first so a failed current-table write cannot erase evidence.
+    _upsert_audit(spark, audit_df, audit_history_path(audit_table_path), include_run_id=True)
+    _upsert_audit(spark, audit_df, audit_table_path, include_run_id=False)
 
     return audit_df
 

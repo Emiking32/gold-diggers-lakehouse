@@ -1,4 +1,4 @@
-"""Run the Bronze, Silver or Gold checks for a logical date."""
+"""Run the DQ gates or verify reporting readiness for a logical date."""
 
 import argparse
 from datetime import date
@@ -13,8 +13,8 @@ from dq.checks import (
     check_zero_null_eur,
     result,
 )
-from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
-from dq.gold_gate import run_gold_checks
+from dq.framework import audit_history_path, check_not_null, enforce_dq_gate, write_audit_results
+from dq.gold_gate import BUSINESS_RULES, GOLD_KEYS, GOLD_TYPES, run_gold_checks
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 from spark_jobs.silver._batch import batch, read
 
@@ -92,7 +92,77 @@ DUPLICATE_REASONS = {
 }
 
 
+def verify_reporting_audit(rows) -> None:
+    """Require successful Gold checks and all three DQ layers for this run."""
+    layers = {row.layer for row in rows}
+    missing_layers = {"bronze", "silver", "gold"} - layers
+    if missing_layers:
+        raise RuntimeError(f"Missing DQ layers for reporting: {sorted(missing_layers)}")
+
+    hard_failures = [
+        f"{row.layer}.{row.table_name}.{row.check_name}"
+        for row in rows
+        if row.severity == "ERROR" and row.status != "PASS"
+    ]
+    if hard_failures:
+        raise RuntimeError(f"Reporting blocked by hard DQ checks: {hard_failures}")
+
+    passed = {
+        (row.table_name, row.check_name)
+        for row in rows
+        if row.layer == "gold" and row.status == "PASS"
+    }
+    for table, keys in GOLD_KEYS.items():
+        required = {
+            "table_available",
+            "expected_schema",
+            "non_empty_table",
+            "unique_" + "_".join(keys),
+            *(f"not_null_{key}" for key in keys),
+            *BUSINESS_RULES.get(table, {}),
+        }
+        missing = {name for name in required if (table, name) not in passed}
+        if missing:
+            raise RuntimeError(f"Missing successful Gold checks for {table}: {sorted(missing)}")
+
+
+def verify_reporting(spark, root, day, run_id) -> None:
+    """Verify published inputs; Streamlit reads Delta directly, without a cache."""
+    audit_path = join_path(root, "dq", "dq_audit_results")
+    history_path = audit_history_path(audit_path)
+    for path in (audit_path, history_path):
+        if not DeltaTable.isDeltaTable(spark, path):
+            raise RuntimeError(f"Missing reporting audit table: {path}")
+
+    # Verify both audit tables are readable. Use history for the exact run.
+    spark.read.format("delta").load(audit_path).schema
+    rows = (
+        spark.read.format("delta")
+        .load(history_path)
+        .filter(
+            (F.col("batch_date") == F.lit(date.fromisoformat(day)))
+            & (F.col("run_id") == F.lit(run_id))
+        )
+        .select("layer", "table_name", "check_name", "severity", "status")
+        .collect()
+    )
+    verify_reporting_audit(rows)
+
+    for table, expected in GOLD_TYPES.items():
+        path = join_path(root, "gold", table)
+        if not DeltaTable.isDeltaTable(spark, path):
+            raise RuntimeError(f"Missing reporting Gold table: {path}")
+        actual = dict(spark.read.format("delta").load(path).dtypes)
+        if any(actual.get(name) != kind for name, kind in expected.items()):
+            raise RuntimeError(f"Reporting schema mismatch: {table}")
+
+    print(f"Reporting inputs verified for {day}, run {run_id}")
+
+
 def run(spark, root, day, layer, run_id):
+    if layer == "reporting":
+        verify_reporting(spark, root, day, run_id)
+        return
     if layer == "gold":
         results = run_gold_checks(spark, root, day, run_id)
         write_audit_results(
@@ -188,7 +258,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--layer",
-        choices=("bronze", "silver", "gold"),
+        choices=("bronze", "silver", "gold", "reporting"),
         required=True,
     )
     parser.add_argument("--batch-date", required=True, help="Logical batch date (YYYY-MM-DD).")

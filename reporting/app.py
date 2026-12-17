@@ -49,7 +49,12 @@ EXPECTED_TABLES = [
     (
         "DQ Audit",
         "dq/dq_audit_results",
-        "Data quality checks and run history",
+        "Latest data quality checks per batch",
+    ),
+    (
+        "DQ Audit",
+        "dq/dq_audit_results_history",
+        "Data quality results by execution ID",
     ),
 ]
 
@@ -84,7 +89,7 @@ def render_overview_tab() -> None:
 
     col1.metric("Reporting dashboards", 4)
     col2.metric("Gold tables available", f"{gold_count}/6")
-    col3.metric("Tables available", f"{ready_count}/7")
+    col3.metric("Tables available", f"{ready_count}/{len(EXPECTED_TABLES)}")
     col4.metric("Missing tables", len(EXPECTED_TABLES) - ready_count)
 
     st.divider()
