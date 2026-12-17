@@ -1,10 +1,10 @@
-# CorpTech Enterprise Lakehouse & Medallion Pipeline (Starter)
+# CorpTech Enterprise Lakehouse & Medallion Pipeline
 
-Student starter repository for the **Apache Spark Lakehouse & Medallion Architecture** course project.
+Student implementation of the **Apache Spark Lakehouse & Medallion Architecture** course project.
 
 - **Assignment Specification:** [`docs/STUDENT_ASSIGNMENT.md`](./docs/STUDENT_ASSIGNMENT.md)
 - **14-Day Data Sanity Checks & KPI Glossary:** [`docs/SANITY_CHECKS.md`](./docs/SANITY_CHECKS.md)
-- **Architecture Design Template (Student Deliverable):** [`docs/architecture.md`](./docs/architecture.md)
+- **Architecture Design Document:** [`docs/architecture.md`](./docs/architecture.md)
 - **Operations Runbook (Student Deliverable):** [`docs/runbook.md`](./docs/runbook.md)
 
 ---
@@ -29,22 +29,31 @@ spark-lakehouse-starter/
 │   ├── download_data.sh          # Linux/macOS wrapper (uses uv / python3 / docker)
 │   └── download_data.ps1         # Windows PowerShell wrapper (uses uv / python / docker)
 ├── dags/
-│   └── medallion_daily_dag.py    # Parameterized Airflow DAG (`clients` wired + TODO tasks)
+│   └── medallion_daily_dag.py    # Parameterized Bronze/Silver/Gold DAG with DQ gates
 ├── spark_jobs/
 │   ├── common/spark_session.py   # Shared Delta/S3A SparkSession builder & path helpers
-│   ├── bronze/                   # Reference `ingest_clients.py` + TODO skeletons
-│   ├── silver/                   # Reference `transform_clients.py` + TODO skeletons
-│   └── gold/                     # TODO skeletons for the 5 Gold marts
+│   ├── bronze/                   # Ingestion jobs for all ten datasets
+│   ├── silver/                   # Cleansed dimensions, facts, SCD2 and quarantine
+│   └── gold/                     # Five required Gold marts + survey comments
 ├── dq/
 │   ├── framework.py              # `DQCheckResult`, `dq_audit_results` Delta writer, gate runner
-│   └── checks.py                 # TODO skeletons for full Bronze/Silver/Gold DQ suite
+│   ├── checks.py                 # Reusable DQ checks
+│   ├── run_gate.py               # Bronze, Silver and Gold gate entry point
+│   └── gold_gate.py              # Gold schema, key and business rules
 ├── reporting/
 │   ├── db.py                     # DuckDB `delta_scan` helper
-│   └── app.py                    # Streamlit Home status page + 4 TODO view tabs
+│   ├── app.py                    # Streamlit Home and four dashboard tabs
+│   ├── finance.py                # Project profitability and department expenses
+│   ├── hr.py                     # eNPS, attrition and survey comments
+│   ├── crm.py                    # Client engagement
+│   └── dq_health.py              # Pipeline DQ monitoring
 ├── tests/
 │   ├── conftest.py               # PySpark local session fixture
 │   ├── test_clients_pipeline.py  # Working tests for reference `clients` Bronze/Silver & DQ audit
-│   └── test_download_data.py     # Unit tests for manifest-driven R2 downloader & verification
+│   ├── test_download_data.py     # Unit tests for manifest-driven R2 downloader & verification
+│   ├── test_gold_*.py            # Gold marts and DQ gate tests
+│   ├── test_dq_framework.py      # Audit history test
+│   └── test_*.py                 # Additional Silver and HR tests
 └── docs/
     ├── STUDENT_ASSIGNMENT.md
     ├── SANITY_CHECKS.md
@@ -86,7 +95,7 @@ Fill in the `R2_*` variables provided by your instructor in `.env`, then run:
 
 *(Both wrappers invoke `scripts/download_data.py`, which reads `MANIFEST.sha256` from Cloudflare R2, downloads and SHA-256-verifies the listed archive before extracting it into `./data/landing`, and checks all 10 required dataset folders. Pass `--verify-only` / `-VerifyOnly` to re-verify locally without downloading, or `--url` / `-Url` for a direct HTTP mirror.)*
 
-### 4. Run the Reference `clients` Mini-Pipeline
+### 4. Run the Reference `clients` Mini-Pipeline (Optional Smoke Test)
 ```bash
 docker compose exec spark-master spark-submit \
   --master spark://spark-master:7077 \
@@ -103,6 +112,18 @@ docker compose exec spark-master spark-submit \
 ```bash
 docker compose run --rm spark-master pytest -v
 ```
+
+### 6. Daily Pipeline and Reporting
+
+The `medallion_daily_pipeline` DAG wires Bronze ingestion, Silver transformations, six Gold jobs and their DQ gates. Use the Airflow UI at `http://localhost:8080` or the trigger command in [the runbook](docs/runbook.md). The reference clients mini-pipeline alone does not populate the dashboards.
+
+After the required Gold and DQ data has been published, start the reporting service:
+
+```bash
+docker compose up -d --build reporting
+```
+
+Open `http://localhost:8501`. The Home page displays table availability and row counts. The sidebar refresh reloads published Delta data. For isolated test roots and targeted validation commands, see the runbook. Do not commit `.env`, downloaded data, or generated Lakehouse outputs.
 
 ---
 
@@ -140,7 +161,7 @@ uv run --no-project --with ruff ruff format --check .
 
 ---
 
-## What Is Provided vs. What You Must Implement
+## Starter Components and Project Status
 
 ### Provided in Starter
 - Dockerized **Spark 3.5.5 + Delta Lake 3.3.0 + Airflow 2.10.5 + DuckDB/Streamlit** environment (with JARs pre-baked for offline execution)
@@ -151,4 +172,11 @@ uv run --no-project --with ruff ruff format --check .
 
 ### Project status
 
-Bronze loads all ten inputs. Silver has jobs for clients, projects, daily FX rates, invoices, expenses, CRM events, and survey responses and answers. The daily DAG runs the available jobs and their data quality checks. Employee history and Silver timesheets are assigned to Cherry. Gold marts, Gold checks, and reporting still need implementation. See the runbook for verification work.
+- **Bronze:** ingestion jobs for all ten source datasets.
+- **Silver:** clients, projects, daily FX, invoices, expenses, CRM events, survey responses/answers, employee SCD2 history and timesheets; applicable quarantine outputs and validation.
+- **Gold:** five required marts (project profitability, department finance, client engagement, HR eNPS analytics and point-in-time employee churn features) plus an additional written survey comments table.
+- **Data quality:** Bronze/Silver gates, Gold schema/key/business rules, and a Delta audit history keyed by run and check.
+- **Reporting:** Home / Overview and four interactive dashboards, with filters, charts and displayed-table CSV exports. DuckDB reads only Gold and DQ tables.
+- **Orchestration:** Bronze, Silver and Gold jobs and DQ gates are wired in Airflow. The final reporting-refresh task remains an `EmptyOperator`.
+
+Individual Gold tests and local sample dashboard checks have been performed. The Gold sample gate recorded 86 passing checks. Full 14-day end-to-end Airflow verification, the 200-day development backfill, historical replay and holdout readiness, and final dashboard reconciliation remain integration tasks. See [architecture.md](docs/architecture.md) for formulas and design assumptions and [runbook.md](docs/runbook.md) for reproducible commands and recorded sample results.
