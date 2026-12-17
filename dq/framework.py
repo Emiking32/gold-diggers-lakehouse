@@ -128,9 +128,11 @@ def write_audit_results(
     audit_df = spark.createDataFrame(rows, schema=DQ_AUDIT_SCHEMA)
 
     if DeltaTable.isDeltaTable(spark, audit_table_path):
+        # One row per (batch_date, layer, table_name, check_name): a re-run or retry
+        # (new run_id) updates the existing row instead of adding a duplicate, and
+        # checks written by different jobs for the same table do not overwrite each other.
         match = (
-            "target.run_id = source.run_id "
-            "AND target.batch_date = source.batch_date "
+            "target.batch_date = source.batch_date "
             "AND target.layer = source.layer "
             "AND target.table_name = source.table_name "
             "AND target.check_name = source.check_name"
