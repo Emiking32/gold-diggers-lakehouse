@@ -191,18 +191,28 @@ def render_compa_ratio(filters):
         fig.update_layout(height=330)
         st.plotly_chart(fig, use_container_width=True)
 
+    display_summary = summary.rename(
+        columns={
+            "employees": "Employees",
+            "known_labels": "Known outcomes",
+            "departures": "Confirmed departures",
+            "unknown_labels": "Unknown outcomes",
+            "attrition_rate_pct": "Attrition rate (%)",
+        }
+    ).round(2)
+
     st.dataframe(
-        summary.rename(
-            columns={
-                "employees": "Employees",
-                "known_labels": "Known outcomes",
-                "departures": "Confirmed departures",
-                "unknown_labels": "Unknown outcomes",
-                "attrition_rate_pct": "Attrition rate (%)",
-            }
-        ).round(2),
+        display_summary,
         use_container_width=True,
         hide_index=True,
+    )
+
+    st.download_button(
+        "Download compensation ratio analysis (CSV)",
+        data=display_summary.to_csv(index=False),
+        file_name="hr_compensation_ratio.csv",
+        mime="text/csv",
+        key="download_hr_compa_ratio",
     )
 
 
@@ -255,26 +265,36 @@ def render_comments(wave, filters):
 
     st.caption(f"Matching comments: {len(comments):,}")
 
+    display_comments = comments[
+        [
+            "department",
+            "seniority_level",
+            "work_mode",
+            "question_id",
+            "comment_text",
+        ]
+    ].rename(
+        columns={
+            "department": "Department",
+            "seniority_level": "Seniority",
+            "work_mode": "Work mode",
+            "question_id": "Question",
+            "comment_text": "Comment",
+        }
+    )
+
     st.dataframe(
-        comments[
-            [
-                "department",
-                "seniority_level",
-                "work_mode",
-                "question_id",
-                "comment_text",
-            ]
-        ].rename(
-            columns={
-                "department": "Department",
-                "seniority_level": "Seniority",
-                "work_mode": "Work mode",
-                "question_id": "Question",
-                "comment_text": "Comment",
-            }
-        ),
+        display_comments,
         use_container_width=True,
         hide_index=True,
+    )
+
+    st.download_button(
+        "Download employee comments (CSV)",
+        data=display_comments.to_csv(index=False),
+        file_name="hr_employee_comments.csv",
+        mime="text/csv",
+        key="download_hr_comments",
     )
 
 
@@ -437,7 +457,7 @@ def render_hr_tab() -> None:
         st.plotly_chart(fig, use_container_width=True)
 
     # Q02-Q10 satisfaction drivers
-    st.subheader("Employee satisfaction drivers")
+    st.subheader("Employee survey drivers (Q02–Q10)")
 
     st.caption("Q01 measures eNPS. Questions Q02-Q10 measure satisfaction on a scale from 1 to 5.")
 
@@ -456,7 +476,7 @@ def render_hr_tab() -> None:
             {
                 "Question": question.upper(),
                 "Driver": label,
-                "Average score": score,
+                "Average score (1–5)": score,
                 "Valid answers": total,
             }
         )
@@ -464,12 +484,12 @@ def render_hr_tab() -> None:
     drivers = pd.DataFrame(driver_rows)
 
     fig = px.bar(
-        drivers.dropna(subset=["Average score"]),
-        x="Average score",
+        drivers.dropna(subset=["Average score (1–5)"]),
+        x="Average score (1–5)",
         y="Driver",
         orientation="h",
         text_auto=".2f",
-        color="Average score",
+        color="Average score (1–5)",
         color_continuous_scale=[
             RED,
             ORANGE,
@@ -493,9 +513,9 @@ def render_hr_tab() -> None:
     )
 
     st.download_button(
-        "Download satisfaction drivers (CSV)",
+        "Download survey results (CSV)",
         data=drivers.to_csv(index=False),
-        file_name="hr_satisfaction_drivers.csv",
+        file_name="hr_survey_results.csv",
         mime="text/csv",
         key="download_hr_drivers",
     )
